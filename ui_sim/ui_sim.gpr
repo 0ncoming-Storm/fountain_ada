@@ -1,0 +1,22 @@
+with "config/ui_sim_config.gpr";
+project Ui_Sim is
+
+   for Source_Dirs use ("src/", "config/");
+   for Object_Dir use "obj/" & Ui_Sim_Config.Build_Profile;
+   for Create_Missing_Dirs use "True";
+   for Exec_Dir use "bin";
+   for Main use ("ui_sim.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use Ui_Sim_Config.Ada_Compiler_Switches & ("-gnatW8");
+   end Compiler;
+
+   package Binder is
+      for Switches ("Ada") use ("-Es"); --  Symbolic traceback
+   end Binder;
+
+   package Install is
+      for Artifacts (".") use ("share");
+   end Install;
+
+end Ui_Sim;

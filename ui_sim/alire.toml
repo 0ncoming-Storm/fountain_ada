@@ -1,0 +1,18 @@
+name = "ui_sim"
+description = "a simulator for 1 bit olded displays"
+version = "0.1.0-dev"
+
+authors = ["Vitez Orban-Imreh"]
+maintainers = ["Vitez Orban-Imreh <ironwood421@gmail.com>"]
+maintainers-logins = ["ls"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+website = ""
+tags = []
+
+executables = ["ui_sim"]
+
+[[depends-on]]
+gfx_1bit = "~0.1.0-dev"
+
+[[pins]]
+gfx_1bit = { path='../gfx_1bit' }
