@@ -298,3 +298,50 @@ Menu flowchart:
                           +----------------------------+ (Info Idle 15s)
 
 ```
+
+
+Plan for the ui part:
+Phase 1: Pure Data Types & State Contracts (fountain_ui-types.ads)
+
+Define all UI state, inputs, and outputs as tight, bounded Ada types with zero dynamic memory (String allocations) and zero hardware dependencies:
+• Inputs (UI_Event): Discrete edge events (None, Btn_A, Btn_B, Btn_C, Tick_1s), plus a single Now : Timestamp_Ms parameter passed down from the caller.
+• Screen & Navigation Types:
+	• Screen_Id: (Blank, Main, Error_Alert, Device_Info, Device_Menu, Edit_Schedule, Edit_Wind, Edit_Mode, System_Menu, System_Health, System_Faults)
+	• Device_Id: (Gate, Pond, Fountain_1, Fountain_2)
+	• Explicit field enums per editor (Schedule_Field = Start_Hr .. Back, Wind_Field = Limit_Val .. Back) instead of raw 0..5 integers.
+• Self-Contained UI_State Record: Holds current Screen, Selected_Dev, Cursor, Edit_Buf, Dismissed_Until (indexed strictly by Fault_Code), Last_Activity_Ms, and Flipped : Boolean.
+• Outputs (UI_Command): Discriminated record emitted only when the user commits a change (None, Save_Device_Settings, Trigger_Test_5s, Set_Display_Flip, Force_Sleep).
+
+Phase 2: Pure State Machine (fountain_ui-sm.ads/.adb, SPARK_Mode => On)
+
+Implement all navigation, timeouts, and fault-dismissal rules in a single pure procedure:
+• procedure Step (State : in out UI_State; Event : UI_Event; Now : Timestamp_Ms; Snap : System_Snapshot; Cmd : out UI_Command) with Global => null.
+• Execution Order Inside Step:
+	1. Wake-from-Blank Swallow: If State.Screen = Blank and Event in Btn_A .. Btn_C, wake to Main, reset Last_Activity_Ms := Now, and return immediately without triggering navigation.
+	2. Inactivity Timeouts (on Tick_1s): Return Device_Info -> Main after 15 s, Menus/Editors -> Main after 30 s (discarding uncommitted Edit_Buf changes), and Main -> Blank after 60 s.
+	3. Fault Override Check: On Main, if Snap has any active fault whose Dismissed_Until timestamp has expired, transition automatically to Error_Alert. Any button on Error_Alert sets Dismissed_Until := Now + 60_000 for active faults and returns to Main.
+	4. Screen Dispatch: Clean case State.Screen handling softkeys (A, B, C), direct Device_Info -> Device_Menu jump, and schedule validation (Start /= End).
+
+Phase 3: Stateless Gfx_1bit Renderer (fountain_ui-render.ads/.adb, SPARK_Mode => On)
+
+Separate pixel drawing completely from state transitions:
+• generic with package Gfx is new Gfx_1bit (<>);
+• procedure Render (State : UI_State; Snap : System_Snapshot);
+• Fixed-Buffer Text Formatting: Use small stack-allocated String (1 .. 21) formatters (e.g., Format_Time, Format_Wind) instead of heap strings.
+• Solid Inverted Selection: Highlight active menu rows and editor fields with Fill_Rect + inverted text rather than a 400 ms blink timer, so the OLED only updates when state actually changes.
+
+Phase 4: Desktop Validation in ui_sim (ui_sim.adb)
+
+Before touching hardware, plug Fountain_UI into your existing GTK4 ui_sim viewer:
+• Add a 1 Hz timer or 't' key in ui_sim to fire Tick_1s events (verifying the 15s / 30s / 60s inactivity timeouts and 60s fault-mute expiry).
+• Add a hotkey (e.g., 'f') in ui_sim to toggle fake faults (Fountain_1 Dry, Gate Offline) in System_Snapshot to verify Error_Alert preemption and dismissal.
+• Run alr gnatprove on fountain_ui-* to prove zero array out-of-bounds or integer overflow issues.
+
+Phase 5: RP2040 Core 1 Integration (node_hub)
+
+Drop the proven Fountain_UI package straight into node_hub's Core 1 UI task:
+• Debouncer (Button_Sampler): Pure record-based 25 ms debouncer (no static locals) that swaps Btn_A <-> Btn_C automatically when State.Flipped = True.
+• Dirty-Only I2C Flush: Call Render (State, Snap) into SH1107_Driver, and call Flush only when Dirty_Count (Display) > 0 (plus Set_Blank / Set_Flip only on edge transitions).
+• Protected Mailbox: Read System_Snapshot and push UI_Command through a single Ravenscar protected object—zero blocking calls into the radio driver.
+Would you like to:
+Start Phase 1 & 2 by drafting fountain_ui-types.ads and fountain_ui-sm.ads with SPARK_Mode => On contractsSketch out the exact 128×64 pixel coordinates for each screen in Phase 3 firstUpgrade ui_sim first to support Tick_1s and simulated fault injection
