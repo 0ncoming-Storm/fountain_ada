@@ -240,3 +240,61 @@ This codebase replaces an earlier C++/Arduino (`WindRadio`) prototype that suffe
    * Flash `node_hub` (Ravenscar/Jorvik SMP) and `node_wind`, `node_fountain_cap`, `node_fountain_opt`, `node_gate` (bare-metal); bench-verify dual-core SMP scheduling, poll recovery, watchdog recovery, and `WFI` thermal draw.
 
    * Install universal 24V dual-swing gate control board + 24V AC transformer + 24V→12V buck converter (for Polaris 12V solenoid lock & EMX exit probe), sleeve fox-chewed actuator jacket in flexible conduit, install submerged optical sensor on `0x04` and RC snubber on `0x02`, and wire `node_gate` (`0x05`) `COM`/`NO` contacts inline with the EMX exit loop.
+  
+Menu flowchart:
+```text
+                        [ OLED SLEEP / BLANK ]
+                        (Charge Pump Off 0x10)
+                           |              ^
+               Any Button  |              | Idle Timeout (e.g., 60s)
+          (Wake & Swallow) v              |
+                  +-------------------------------+
+
+                  |          MAIN SCREEN          |
+                  |  Top:    HH:MM    W:XX km/h   |
+                  |  Mid:    G:EN P:ON F1:ON F2:--|
+                  |  Footer: [A:DEV] [B:SYS]      |
+                  +-------------------------------+
+
+                    |      |                     ^
+    Active Fault    |      | [A]                 |
+  (Offline, Dry,    |      |                     | [B]
+   RTC, Future)     |      |                     |
+         v          |      v                     |
++-----------------+ |  +-----------------------+ |  +-----------------------+
+
+|  ERROR SCREEN   | |  |     DEVICE INFO       | |  |     SYSTEM MENU       |
+| ! SYSTEM FAULT! | |  | [Gate|Pond|F1|F2]     | |  | > Screen Flip (0/180) |
+| - FOUNT1 DRY    | |  | Relay: ON | Water: OK | |  |   Radio / Node Health |
+| - GATE OFFLINE  | |  | Wind<15 | 08:00-20:00 | |  |   Active Faults Log   |
+| [ANY: DISMISS]  | |  | [A:PREV][B:EDIT][C:NXT| |  |   Sleep Screen Now    |
++-----------------+ |  +-----------------------+ |  |   Back                |
+
+         |          |     |       |              |  +-----------------------+
+         +----------+     |       | [B]          |     |                 ^
+         (60s Mute)       |       v              |     | [B] Select      |
+
+                          |  +-----------------------+ |     v                 |
+                          |  |    DEVICE SETTINGS    | |  +-----------------------+
+                          |  | > Schedule            | |  |  SYSTEM SUB-VIEWS     |
+                          |  |   Wind Limit          | |  | - Node RSSI & Age (s) |
+                          |  |   Mode (Off/Auto/Tst) | |  | - Fault Bitmask Dump  |
+                          |  |   Back                | |  | [ANY: BACK]           |
+                          |  +-----------------------+ |  +-----------------------+
+                          |     |           |          |
+                          |     | [B:Back]  | [B]      |
+                          |     +-----------+          |
+                          |                 |          |
+                          |                 v          |
+                          |  +-----------------------+ |
+                          |  |     INLINE EDITOR     | |
+                          |  | - Time: HH:MM - HH:MM | |
+                          |  | - Wind: XX km/h       | |
+                          |  | - Mode: Off/Auto/5s   | |
+                          |  | [A:+/Prev][B:OK][C:-] | |
+                          |  +-----------------------+ |
+                          |             |              |
+                          |             +--------------+ (Menu Idle 30s)
+                          +----------------------------+ (Info Idle 15s)
+
+```
