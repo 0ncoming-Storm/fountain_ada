@@ -5,6 +5,7 @@ with Interfaces;
 package body Gfx_1bit is
 
    use type Interfaces.Unsigned_8;
+   use type Interfaces.Integer_64;
 
    type Column_Array is array (0 .. 4) of Interfaces.Unsigned_8;
    type Font_Array is array (Character'(' ') .. '~') of Column_Array;
@@ -117,6 +118,7 @@ package body Gfx_1bit is
    begin
       for Y in Y_Coord loop
          for X in X_Coord loop
+            pragma Assert (X < Width and then Y < Height);
             Set_Pixel (X, Y, On);
          end loop;
       end loop;
@@ -125,6 +127,8 @@ package body Gfx_1bit is
    procedure Put_Pixel (X : Integer; Y : Integer; On : Boolean := True) is
    begin
       if X in 0 .. Width - 1 and then Y in 0 .. Height - 1 then
+         pragma Assert
+           (Natural (X) < Width and then Natural (Y) < Height);
          Set_Pixel (Natural (X), Natural (Y), On);
       end if;
    end Put_Pixel;
@@ -132,24 +136,62 @@ package body Gfx_1bit is
    procedure Draw_HLine
      (X : Integer; Y : Integer; Length : Natural; On : Boolean := True)
    is
+      X1 : Interfaces.Integer_64;
+      X2 : Interfaces.Integer_64;
+      XA : Integer;
+      XB : Integer;
    begin
-      if Length = 0 then
+      if Length = 0 or else Y not in 0 .. Height - 1 then
          return;
       end if;
-      for I in 0 .. Length - 1 loop
-         Put_Pixel (X + I, Y, On);
+      X1 := Interfaces.Integer_64 (X);
+      X2 := X1 + Interfaces.Integer_64 (Length) - 1;
+      if X2 < 0 or else X1 > Interfaces.Integer_64 (Width - 1) then
+         return;
+      end if;
+      if X1 < 0 then
+         X1 := 0;
+      end if;
+      if X2 > Interfaces.Integer_64 (Width - 1) then
+         X2 := Interfaces.Integer_64 (Width - 1);
+      end if;
+      pragma Assert
+        (X1 >= 0 and then X2 <= Interfaces.Integer_64 (Width - 1));
+      XA := Integer (X1);
+      XB := Integer (X2);
+      for I in XA .. XB loop
+         Put_Pixel (I, Y, On);
       end loop;
    end Draw_HLine;
 
    procedure Draw_VLine
      (X : Integer; Y : Integer; Length : Natural; On : Boolean := True)
    is
+      Y1 : Interfaces.Integer_64;
+      Y2 : Interfaces.Integer_64;
+      YA : Integer;
+      YB : Integer;
    begin
-      if Length = 0 then
+      if Length = 0 or else X not in 0 .. Width - 1 then
          return;
       end if;
-      for I in 0 .. Length - 1 loop
-         Put_Pixel (X, Y + I, On);
+      Y1 := Interfaces.Integer_64 (Y);
+      Y2 := Y1 + Interfaces.Integer_64 (Length) - 1;
+      if Y2 < 0 or else Y1 > Interfaces.Integer_64 (Height - 1) then
+         return;
+      end if;
+      if Y1 < 0 then
+         Y1 := 0;
+      end if;
+      if Y2 > Interfaces.Integer_64 (Height - 1) then
+         Y2 := Interfaces.Integer_64 (Height - 1);
+      end if;
+      pragma Assert
+        (Y1 >= 0 and then Y2 <= Interfaces.Integer_64 (Height - 1));
+      YA := Integer (Y1);
+      YB := Integer (Y2);
+      for I in YA .. YB loop
+         Put_Pixel (X, I, On);
       end loop;
    end Draw_VLine;
 
@@ -157,34 +199,62 @@ package body Gfx_1bit is
      (X : Integer; Y : Integer; W : Natural; H : Natural;
       On : Boolean := True)
    is
+      Y1 : Interfaces.Integer_64;
+      Y2 : Interfaces.Integer_64;
+      YA : Integer;
+      YB : Integer;
    begin
-      if H = 0 then
+      if W = 0 or else H = 0
+        or else X >= Width or else X <= -Integer (W)
+      then
          return;
       end if;
-      for Row in 0 .. H - 1 loop
-         Draw_HLine (X, Y + Row, W, On);
+      Y1 := Interfaces.Integer_64 (Y);
+      Y2 := Y1 + Interfaces.Integer_64 (H) - 1;
+      if Y2 < 0 or else Y1 > Interfaces.Integer_64 (Height - 1) then
+         return;
+      end if;
+      if Y1 < 0 then
+         Y1 := 0;
+      end if;
+      if Y2 > Interfaces.Integer_64 (Height - 1) then
+         Y2 := Interfaces.Integer_64 (Height - 1);
+      end if;
+      pragma Assert
+        (Y1 >= 0 and then Y2 <= Interfaces.Integer_64 (Height - 1));
+      YA := Integer (Y1);
+      YB := Integer (Y2);
+      for Row in YA .. YB loop
+         Draw_HLine (X, Row, W, On);
       end loop;
    end Fill_Rect;
 
    procedure Draw_Char
      (X : Integer; Y : Integer; C : Character; Invert : Boolean := False)
    is
-      Ch : Character := C;
-      Bits : Interfaces.Unsigned_8;
+      Bits   : Interfaces.Unsigned_8;
       Bit_On : Boolean;
+      PX     : Interfaces.Integer_64;
+      PY     : Interfaces.Integer_64;
    begin
-      if Ch not in ' ' .. '~' then
-         Ch := ' ';
-      end if;
       for Col in 0 .. 5 loop
          for Row in 0 .. 7 loop
             if Col = 5 or else Row = 7 then
                Bit_On := False;
-            else
-               Bits := Font (Ch) (Col);
+            elsif C in ' ' .. '~' then
+               Bits := Font (C) (Col);
                Bit_On := (Bits and Masks (Row)) /= 0;
+            else
+               Bit_On := False;
             end if;
-            Put_Pixel (X + Col, Y + Row, On => Bit_On xor Invert);
+            PX := Interfaces.Integer_64 (X) + Interfaces.Integer_64 (Col);
+            PY := Interfaces.Integer_64 (Y) + Interfaces.Integer_64 (Row);
+            if PX >= 0 and then PX < Interfaces.Integer_64 (Width)
+              and then PY >= 0 and then PY < Interfaces.Integer_64 (Height)
+            then
+               Put_Pixel (Integer (PX), Integer (PY),
+                          On => Bit_On xor Invert);
+            end if;
          end loop;
       end loop;
    end Draw_Char;
@@ -192,14 +262,27 @@ package body Gfx_1bit is
    procedure Draw_String
      (X : Integer; Y : Integer; Text : String; Invert : Boolean := False)
    is
-      Offset : Natural := 0;
-      Pos_X : Integer;
+      Pos_X : Interfaces.Integer_64;
+      Step  : Interfaces.Integer_64;
    begin
       for I in Text'Range loop
-         Pos_X := X + Offset * 6;
-         exit when Pos_X >= Width;
-         Draw_Char (Pos_X, Y, Text (I), Invert);
-         Offset := Offset + 1;
+         declare
+            Diff : constant Interfaces.Integer_64 :=
+              Interfaces.Integer_64 (I)
+              - Interfaces.Integer_64 (Text'First);
+         begin
+            pragma Assert
+              (Diff >= 0 and then Diff <= 16#FFFF_FFFF#);
+            Step := Diff * 6;
+            pragma Assert (Step <= 25_769_803_770);
+            Pos_X := Interfaces.Integer_64 (X) + Step;
+            exit when Pos_X >= Interfaces.Integer_64 (Width);
+            if Pos_X >= 0
+              and then Pos_X <= Interfaces.Integer_64 (Integer'Last)
+            then
+               Draw_Char (Integer (Pos_X), Y, Text (I), Invert);
+            end if;
+         end;
       end loop;
    end Draw_String;
 

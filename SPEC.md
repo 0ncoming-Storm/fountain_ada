@@ -96,13 +96,13 @@ This codebase replaces an earlier C++/Arduino (`WindRadio`) prototype that suffe
 
 3. **`gfx_1bit` & `sh1107`** *(Published Alire Crates — Display Stack)*
 
-   * **`gfx_1bit` (`SPARK_Mode => On`):** Zero-dependency generic 1-bit canvas (`Width`, `Height`, `Set_Pixel`) with proven bounds clipping (`Clear`, `Put_Pixel`, `Draw_HLine`, `Draw_VLine`, `Fill_Rect`, `Draw_Char`, `Draw_String`).
+   * **`gfx_1bit` (`SPARK_Mode => On`):** Zero-dependency generic 1-bit canvas (`Width`, `Height`, `Set_Pixel`) with proven bounds clipping (`Clear`, `Put_Pixel`, `Draw_HLine`, `Draw_VLine`, `Fill_Rect`, `Draw_Char`, `Draw_String`) and a 5×7 printable ASCII font. Clipping is proved for the 128×64 instantiation.
 
-   * **`sh1107` (`SPARK_Mode => Off`):** Depends only on `hal` (`HAL.I2C`). Targets the Adafruit 128×64 OLED FeatherWing (`0x3C` I2C, 100 kHz standard mode with bounded transfer timeouts).
+   * **`sh1107`:** Targets the Adafruit 128×64 OLED FeatherWing (`0x3C` I2C, 100 kHz standard mode). `SH1107_Codec` is `SPARK_Mode => On` and proved. `SH1107_Driver` is `SPARK_Mode => Off` and uses an abstract `I2C_Writer` interface. A real HAL adapter with bounded transfer timeouts is still to be added.
 
      * Supports 180° hardware flip (`0xA0`/`0xA1` segment remap + `0xC0`/`0xC8` COM scan direction).
 
-     * **Dirty-Page Tracking & Quiet Charge Pump:** Tracks a 16-bit `Dirty_Pages` mask (`16 pages × 64 bytes`) and only flushes modified pages on state changes (never unconditionally on a timer). Sets moderate contrast (`0x50`) and powers down the DC-DC charge pump (`0x8D, 0x10`) during idle screen blanking to eliminate capacitor buzz and burn-in.
+     * **Dirty-Page Tracking & Quiet Charge Pump:** Uses a 1024-byte shadow buffer (`8 pages × 128 columns`) with a dirty flag per page, and only flushes modified pages on state changes (never unconditionally on a timer). Sets moderate contrast (`0x50`) and powers down the DC-DC charge pump (`0x8D, 0x10`) during screen blanking to eliminate capacitor buzz and burn-in. See `OLED_DRIVER.md` for status and hardware bring-up work.
 
 4. **`fountain_core`** *(Application Library — Pure Logic, `SPARK_Mode => On`)*
 
@@ -112,7 +112,7 @@ This codebase replaces an earlier C++/Arduino (`WindRadio`) prototype that suffe
 
 5. **`ui_sim`** *(Native Linux Test Harness)*
 
-   * Renders `gfx_1bit` to the terminal using UTF-8 half-blocks (`█`, `▀`, `▄`) and simulates button presses and poll ticks interactively.
+   * Drives the real `gfx_1bit` and `sh1107` code against a virtual SH1107 panel and fake I2C sink. It reads button bytes on stdin and writes one 1024-byte frame per command on stdout. `tools/viewer.py` is a GTK 4 window that shows the frame with square pixels and sends A/B/C button presses. `--selftest` checks codec math, init bytes, flush and dirty pages, flip, blank/wake, I2C failure and retry, and graphics clipping.
 
 ## 3. Hardware Node Topology (5-Node Polled Star Network)
 

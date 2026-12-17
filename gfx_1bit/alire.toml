@@ -1,5 +1,5 @@
 name = "gfx_1bit"
-description = "a graphics libary for 1 bit oled displays"
+description = "a graphics library for 1 bit OLED displays"
 version = "0.1.0-dev"
 
 authors = ["Vitez Orban-Imreh"]

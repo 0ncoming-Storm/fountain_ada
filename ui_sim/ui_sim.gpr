@@ -6,9 +6,11 @@ project Ui_Sim is
    for Create_Missing_Dirs use "True";
    for Exec_Dir use "bin";
    for Main use ("ui_sim.adb");
+   for Languages use ("Ada", "C");
 
    package Compiler is
-      for Default_Switches ("Ada") use Ui_Sim_Config.Ada_Compiler_Switches & ("-gnatW8");
+      for Default_Switches ("Ada") use
+        Ui_Sim_Config.Ada_Compiler_Switches & ("-gnatW8", "-gnat2022");
    end Compiler;
 
    package Binder is

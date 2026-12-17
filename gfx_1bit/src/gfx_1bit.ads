@@ -3,7 +3,8 @@ pragma SPARK_Mode (On);
 generic
   Width : Positive;
   Height : Positive;
-  with procedure Set_Pixel (X : Natural; Y : Natural; On : Boolean);
+  with procedure Set_Pixel (X : Natural; Y : Natural; On : Boolean)
+    with Pre => X < Width and then Y < Height;
 package Gfx_1bit is
   subtype X_Coord is Natural range 0 .. Width - 1;
   subtype Y_Coord is Natural range 0 .. Height - 1;

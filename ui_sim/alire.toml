@@ -1,5 +1,5 @@
 name = "ui_sim"
-description = "a simulator for 1 bit olded displays"
+description = "a simulator for 1 bit OLED displays"
 version = "0.1.0-dev"
 
 authors = ["Vitez Orban-Imreh"]
@@ -13,6 +13,8 @@ executables = ["ui_sim"]
 
 [[depends-on]]
 gfx_1bit = "~0.1.0-dev"
+sh1107 = "~0.1.0-dev"
 
 [[pins]]
 gfx_1bit = { path='../gfx_1bit' }
+sh1107 = { path='../sh1107' }

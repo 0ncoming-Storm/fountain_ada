@@ -8,7 +8,8 @@ package SX1231 is
    subtype AES_128_Key      is UInt8_Array (1 .. 16);
    subtype Node_Address     is UInt8;
    subtype Tx_Power_dBm     is Integer range -18 .. 20;
-   subtype Payload_Length   is Natural range 0 .. 62; -- 64B AES FIFO limit minus Len & Dest
+   --  64-byte AES FIFO limit minus length and destination bytes.
+   subtype Payload_Length   is Natural range 0 .. 62;
    subtype Payload_Buffer   is UInt8_Array (1 .. 62);
 
    Broadcast_Default : constant Node_Address := 16#FF#;
@@ -90,10 +91,10 @@ private
       CS   : not null HAL.GPIO.Any_GPIO_Point;
       RST  : not null HAL.GPIO.Any_GPIO_Point;
       DIO0 : not null HAL.GPIO.Any_GPIO_Point) is tagged limited record
-      Current_Mode  : Operating_Mode := Sleep;
-      Cached_Config : Radio_Config;
-      Last_RSSI     : Integer        := -127;
-      AES_Enabled   : Boolean        := False;
+         Current_Mode  : Operating_Mode := Sleep;
+         Cached_Config : Radio_Config;
+         Last_RSSI     : Integer        := -127;
+         AES_Enabled   : Boolean        := False;
    end record;
 
 end SX1231;
