@@ -72,6 +72,48 @@ package body SX1231_Driver is
       Bus.SPI_Transfer (Tx, Rx, St);
    end Burst_Write;
 
+   --  Rewrite Op_Mode to continuous RX and track the result. On a bus
+   --  failure the true chip mode cannot be known, so R.Mode becomes
+   --  Unknown rather than claiming RX.
+   procedure Restore_To_RX
+     (Bus     : in out Radio_Bus'Class;
+      R       : in out Radio;
+      Success : out Boolean)
+   is
+      St : Bus_Status;
+   begin
+      Write_Reg (Bus, Reg_Op_Mode, 16#10#, St);
+      Success := St = Bus_Status'(Ok);
+      if Success then
+         R.Mode := RX;
+      else
+         R.Mode := Unknown;
+      end if;
+   end Restore_To_RX;
+
+   --  Clear a corrupt or partially drained FIFO and return to RX. The
+   --  SX1231 only drops the FIFO contents and the latched PayloadReady
+   --  flag on a real mode change out of RX, so pass through Standby
+   --  instead of merely rewriting the RX mode byte; rewriting RX over RX
+   --  is a no-op and would leave a stale PayloadReady set, livelocking
+   --  a polled receive loop on the same garbage frame.
+   procedure Recover_And_Restart_RX
+     (Bus     : in out Radio_Bus'Class;
+      R       : in out Radio;
+      Success : out Boolean)
+   is
+      St : Bus_Status;
+   begin
+      Write_Reg (Bus, Reg_Op_Mode, 16#04#, St);
+      if St /= Bus_Status'(Ok) then
+         R.Mode := Unknown;
+         Success := False;
+         return;
+      end if;
+      R.Mode := Standby;
+      Restore_To_RX (Bus, R, Success);
+   end Recover_And_Restart_RX;
+
    procedure Initialize
      (R      : in out Radio;
       Bus    : in out Radio_Bus'Class;
@@ -114,7 +156,10 @@ package body SX1231_Driver is
       R.Config := Config;
       R.PA := Compute_PA_Config (Config.Power_dBm, Config.Is_HCW);
       R.Last_RSSI := -127;
-      R.Mode := Sleep;
+      --  The reset pulse leaves the chip in Standby and the bus may be
+      --  failing, so the mode is not yet known. It becomes RX only on
+      --  full success below.
+      R.Mode := Unknown;
 
       Bus.Set_Reset (True);
       Bus.Delay_Us (200);
@@ -218,11 +263,12 @@ package body SX1231_Driver is
       Payload_Len : out Payload_Length;
       Status      : out Status_Code)
    is
-      Raw       : U8 := 0;
-      Raw_Data  : Byte_Array (1 .. 64) := [others => 0];
-      Raw_Len   : Natural;
-      St        : Bus_Status := Bus_Status'(Ok);
-      Decode_Ok : Boolean := False;
+      Raw        : U8 := 0;
+      Raw_Data   : Byte_Array (1 .. 64) := [others => 0];
+      Raw_Len    : Natural;
+      St         : Bus_Status := Bus_Status'(Ok);
+      Decode_Ok  : Boolean := False;
+      Restore_Ok : Boolean := False;
    begin
       Dest_Addr := 0;
       Payload := [others => 0];
@@ -248,19 +294,22 @@ package body SX1231_Driver is
       end if;
       Raw_Len := Natural (Raw);
       if Raw_Len = 0 or else Raw_Len > 64 then
+         --  Corrupt length byte: the frame was not drained and
+         --  PayloadReady is still latched, so recover the FIFO via
+         --  Standby before restarting RX. Status keeps the root cause
+         --  (Err_Bad_Frame); a recovery fault shows up as
+         --  Current_Mode = Unknown instead of masking it.
+         Recover_And_Restart_RX (Bus, R, Restore_Ok);
          Status := Err_Bad_Frame;
-         Write_Reg (Bus, Reg_Op_Mode, 16#10#, St);
-         if St /= Bus_Status'(Ok) then
-            Status := Err_SPI_Fault;
-         else
-            R.Mode := RX;
-         end if;
          return;
       end if;
 
       Burst_Read (Bus, Reg_Fifo, Raw_Data (1 .. Raw_Len), St);
       if St /= Bus_Status'(Ok) then
-         Write_Reg (Bus, Reg_Op_Mode, 16#10#, St);
+         --  Root cause is the SPI fault; still try to recover the FIFO
+         --  so a transient fault does not leave PayloadReady latched.
+         --  If recovery also fails, Current_Mode becomes Unknown.
+         Recover_And_Restart_RX (Bus, R, Restore_Ok);
          Status := Err_SPI_Fault;
          return;
       end if;
@@ -277,14 +326,21 @@ package body SX1231_Driver is
          Dest_Addr := 0;
          Payload := [others => 0];
          Payload_Len := 0;
+         --  The advertised length was drained but the frame was corrupt
+         --  (or the length byte lied, leaving FIFO residue), so recover
+         --  via Standby for the same reason as above and keep the root
+         --  cause in Status.
+         Recover_And_Restart_RX (Bus, R, Restore_Ok);
          Status := Err_Bad_Frame;
+         return;
       end if;
 
-      Write_Reg (Bus, Reg_Op_Mode, 16#10#, St);
-      if St /= Bus_Status'(Ok) then
+      --  Success path: the FIFO was fully drained, so PayloadReady has
+      --  self-cleared and a plain rewrite of RX is enough. Here a failed
+      --  restore is the only error, so it is reported directly.
+      Restore_To_RX (Bus, R, Restore_Ok);
+      if not Restore_Ok then
          Status := Err_SPI_Fault;
-      else
-         R.Mode := RX;
       end if;
    end Receive;
 
@@ -430,10 +486,20 @@ package body SX1231_Driver is
          Cleanup_Ok := not Failed;
          if Cleanup_Ok then
             R.Mode := RX;
+         else
+            --  The true chip mode is unknowable over a failing bus.
+            R.Mode := Unknown;
          end if;
       end;
 
-      if not Cleanup_Ok then
+      --  Status reports the root cause of the TX attempt whenever there
+      --  was one (for example Err_Tx_Timeout); a cleanup fault never
+      --  masks it. A cleanup fault is instead always visible as
+      --  Current_Mode = Unknown, and only becomes Status = Err_SPI_Fault
+      --  when the attempt itself succeeded.
+      if Attempt_Status /= Status_Code'(Ok) then
+         Status := Attempt_Status;
+      elsif not Cleanup_Ok then
          Status := Err_SPI_Fault;
       else
          Status := Attempt_Status;

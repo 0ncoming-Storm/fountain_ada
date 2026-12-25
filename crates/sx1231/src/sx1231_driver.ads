@@ -44,7 +44,10 @@ package SX1231_Driver is
       Err_Bad_Frame,
       Err_SPI_Fault);
 
-   type Operating_Mode is (Sleep, Standby, Freq_Synth, RX, TX);
+   --  Unknown means a bus failure made the true chip mode unknowable.
+   --  When Current_Mode returns Unknown the radio must be initialized
+   --  again before further use.
+   type Operating_Mode is (Sleep, Standby, Freq_Synth, RX, TX, Unknown);
 
    type Radio_Config is record
       Frequency_Hz      : SX1231_Codec.Frequency_Hz :=
@@ -68,7 +71,12 @@ package SX1231_Driver is
       Status : out Status_Code);
 
    --  Listen-before-talk check, FIFO burst write, TX, then unconditional
-   --  PA and DIO cleanup back to RX.
+   --  PA and DIO cleanup back to RX. Status reports the root cause of a
+   --  failed TX attempt (for example Err_Tx_Timeout) even when the
+   --  cleanup also fails. A cleanup fault is reported through
+   --  Current_Mode = Unknown instead of masking the root cause, and only
+   --  becomes Status = Err_SPI_Fault when the attempt itself succeeded.
+   --  Call Initialize again whenever Current_Mode returns Unknown.
    procedure Transmit
      (R         : in out Radio;
       Bus       : in out Radio_Bus'Class;
@@ -81,6 +89,13 @@ package SX1231_Driver is
       Bus : in out Radio_Bus'Class) return Boolean;
 
    --  Drain one packet from the FIFO while leaving the radio in RX.
+   --  Status reports the first (root-cause) error and is never masked by
+   --  a later recovery failure. A corrupt length byte or corrupt frame is
+   --  recovered by passing through Standby, which clears the FIFO and the
+   --  latched PayloadReady flag. If the radio cannot be returned to RX,
+   --  Status keeps the root cause and Current_Mode becomes Unknown; if
+   --  the only failure is the return to RX itself, Status is Err_SPI_Fault.
+   --  Call Initialize again whenever Current_Mode returns Unknown.
    procedure Receive
      (R           : in out Radio;
       Bus         : in out Radio_Bus'Class;
@@ -91,6 +106,9 @@ package SX1231_Driver is
 
    function Last_RSSI_dBm (R : Radio) return Integer;
 
+   --  Last known operating mode of the radio. Returns Unknown after a
+   --  bus failure that leaves the true mode unknowable; Initialize must
+   --  then be called again before further use.
    function Current_Mode (R : Radio) return Operating_Mode;
 
 private
