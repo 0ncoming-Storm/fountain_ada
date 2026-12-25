@@ -18,7 +18,11 @@ project Radio_Rx is
    end Compiler;
 
    package Linker is
-      for Default_Switches ("Ada") use Rp2040_App_Boot.Linker_Switches;
+      --  The main procedure has a ~3 KB stack frame; the 2 KB default
+      --  overflows into the interrupt stack and breaks the first timer
+      --  interrupt.  Give the core 0 stack 8 KB.
+      for Default_Switches ("Ada") use
+        Rp2040_App_Boot.Linker_Switches & ("-Wl,--defsym=__stack_size=8192");
    end Linker;
 
    package Builder is

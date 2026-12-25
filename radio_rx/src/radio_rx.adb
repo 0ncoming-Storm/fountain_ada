@@ -18,11 +18,13 @@ procedure Radio_Rx is
    use type SX1231_Driver.Status_Code;
    use type USB.Device.Init_Result;
 
+   type Seq_Number is mod 65536;
+   subtype Accum is Long_Long_Integer;
+
    LED   : GPIO_Point := (Pin => 13);
    Btn_A : constant GPIO_Point := (Pin => 9);
    Btn_B : constant GPIO_Point := (Pin => 6);
    Btn_C : constant GPIO_Point := (Pin => 5);
-   Max_Chars : constant := SH1107_Codec.Width / 6;
 
    USB_Stack   : USB.Device.USB_Device_Stack (Max_Classes => 1);
    Serial_Port : aliased USB.Device.Serial.Default_Serial_Class
@@ -47,12 +49,10 @@ procedure Radio_Rx is
       AES_Enabled       => False);
 
    Radio_Ok       : Boolean := False;
-   Init_Done      : Boolean := False;
    USB_Ready      : Boolean := False;
    Has_Message    : Boolean := False;
    Last_Message   : String (1 .. 19) := [others => ' '];
    Last_Len       : Natural := 0;
-   Rx_Count       : Natural := 0;
    Last_Rssi_dBm  : Integer := 0;
    Dest           : SX1231_Codec.U8 := 0;
    Payload        : SX1231_Codec.FIFO_Buffer := [others => 0];
@@ -64,39 +64,44 @@ procedure Radio_Rx is
    OLED_Ready     : Boolean := False;
    Step_Text      : String (1 .. 13) := [others => ' '];
    Prev_A, Prev_B, Prev_C : Boolean := False;
-   Prev_DTE       : Boolean := False;
-   Next_Sample    : Time := Clock + Milliseconds (20);
+   Serial_Enabled : Boolean := False;
+
+   Start_Time      : constant Time := Clock;
+   Next_Stat       : Time := Clock + Seconds (5);
+   Next_Sample     : Time := Clock + Milliseconds (20);
+   Next_Display    : Time := Clock + Milliseconds (250);
    Next_OLED_Retry : Time := Clock + Milliseconds (500);
+   Display_Dirty   : Boolean := False;
+
+   --  Delivery statistics. 64-bit accumulators for 24 h runs and
+   --  products such as rssi_sum * 10.
+   Rx_Total       : Accum := 0;
+   Lost_Total     : Accum := 0;
+   Dup_Total      : Accum := 0;
+   Unparsed_Total : Accum := 0;
+   Last_Seq       : Seq_Number := 0;
+   Seq_Valid      : Boolean := False;
+   Rssi_Min       : Accum := 0;
+   Rssi_Max       : Accum := 0;
+   Rssi_Sum       : Accum := 0;
+   Rssi_Count     : Accum := 0;
 
    CRLF : constant String := ASCII.CR & ASCII.LF;
 
-   function Trim_Image (V : Natural) return String is
-      Img : constant String := Natural'Image (V);
-   begin
-      return Img (Img'First + 1 .. Img'Last);
-   end Trim_Image;
-
-   function Trim_Int (V : Integer) return String is
-      Img : constant String := Integer'Image (V);
+   function Trim_LL (V : Accum) return String is
+      Img : constant String := Accum'Image (V);
    begin
       if Img (Img'First) = ' ' then
          return Img (Img'First + 1 .. Img'Last);
       else
          return Img;
       end if;
-   end Trim_Int;
+   end Trim_LL;
 
-   function Format_Count (V : Natural) return String is
-      S : constant String := Trim_Image (V);
+   function Uptime_Ms return Accum is
    begin
-      if V < 10 then
-         return "00" & S;
-      elsif V < 100 then
-         return "0" & S;
-      else
-         return S;
-      end if;
-   end Format_Count;
+      return Accum (To_Duration (Clock - Start_Time) * 1000.0);
+   end Uptime_Ms;
 
    procedure Set_Step (S : String) is
    begin
@@ -110,12 +115,76 @@ procedure Radio_Rx is
       Serial_Port.Write (RP.Device.UDC, S, Len);
    end Send;
 
+   --  Do not use List_Ctrl_State.DTE_Is_Present here: the USB serial class
+   --  leaves that state uninitialized until the host sends its first control
+   --  request.  Sending early can arm a packet that a later port reset drops,
+   --  which leaves the class TX_In_Progress flag stuck.  Serial_Enabled is
+   --  set only after a settle period that covers host reset and enumeration.
    procedure Log (S : String) is
    begin
-      if Serial_Port.List_Ctrl_State.DTE_Is_Present then
+      if Serial_Enabled then
          Send (S & CRLF);
       end if;
    end Log;
+
+   --  Parse the "S=<n>" field. Accepts the field at the start of the
+   --  payload or after a comma. Legacy or malformed payloads return
+   --  Found = False.
+   function Parse_Seq (P : String; Found : out Boolean) return Seq_Number is
+      Acc         : Natural := 0;
+      Digit_Count : Natural := 0;
+      Ok          : Boolean := True;
+      Digit  : Natural;
+      J      : Integer;
+   begin
+      Found := False;
+      for Index in P'Range loop
+         if P (Index) = 'S'
+           and then Index < P'Last
+           and then P (Index + 1) = '='
+           and then (Index = P'First or else P (Index - 1) = ',')
+         then
+            J := Index + 2;
+            Acc := 0;
+            Digit_Count := 0;
+            Ok := True;
+            while J <= P'Last and then P (J) in '0' .. '9' loop
+               Digit := Character'Pos (P (J)) - Character'Pos ('0');
+               if Acc > 6553 or else (Acc = 6553 and then Digit > 5) then
+                  Ok := False;
+                  exit;
+               end if;
+               Acc := Acc * 10 + Digit;
+               Digit_Count := Digit_Count + 1;
+               J := J + 1;
+            end loop;
+            if Ok and then Digit_Count > 0
+              and then (J > P'Last or else P (J) = ',')
+            then
+               Found := True;
+               return Seq_Number (Acc);
+            end if;
+            return 0;
+         end if;
+      end loop;
+      return 0;
+   end Parse_Seq;
+
+   procedure Emit_Stat is
+      Avg10 : Accum := 0;
+   begin
+      if Rssi_Count > 0 then
+         Avg10 := (Rssi_Sum * 10) / Rssi_Count;
+      end if;
+      Log ("STAT," & Trim_LL (Uptime_Ms) & ","
+           & Trim_LL (Rx_Total) & ","
+           & Trim_LL (Lost_Total) & ","
+           & Trim_LL (Dup_Total) & ","
+           & Trim_LL (Accum (Last_Seq)) & ","
+           & Trim_LL (Rssi_Min) & ","
+           & Trim_LL (Avg10) & ","
+           & Trim_LL (Rssi_Max));
+   end Emit_Stat;
 
    procedure Set_Pixel
      (X  : Natural;
@@ -137,13 +206,12 @@ procedure Radio_Rx is
         SH1107_Driver.Flipped (Display);
       Status_Text : constant String :=
         (if Radio_Ok then "OK" else "ERR");
-      Count_Text  : constant String := Format_Count (Rx_Count);
-      Rssi_Line   : constant String :=
-        "RSSI:" & Trim_Int (Last_Rssi_dBm) & "dBm #" & Count_Text;
-      Status_Full : constant String :=
-        (if Init_Done then "Status=" & Radio_Init_St'Image
-         else "Status=PENDING");
-      N : constant Natural := Natural'Min (Status_Full'Length, Max_Chars);
+      Rx_Line : constant String :=
+        "RX:" & Trim_LL (Rx_Total) & " LOST:" & Trim_LL (Lost_Total);
+      Seq_Line : constant String :=
+        "SEQ:" & Trim_LL (Accum (Last_Seq)) & " DUP:" & Trim_LL (Dup_Total);
+      Rssi_Line : constant String :=
+        "RSSI:" & Trim_LL (Accum (Last_Rssi_dBm)) & "dBm";
    begin
       if Was_Flipped then
          SH1107_Driver.Set_Flip (Display, OLED_Port, False, St);
@@ -156,27 +224,16 @@ procedure Radio_Rx is
          Status_Text, Invert => False);
 
       if Has_Message and then Last_Len > 0 then
-         Gfx.Draw_String (0, 14, Last_Message (1 .. Last_Len),
+         Gfx.Draw_String (0, 12, Last_Message (1 .. Last_Len),
                           Invert => False);
       else
-         Gfx.Draw_String (0, 14, Step_Text, Invert => False);
+         Gfx.Draw_String (0, 12, Step_Text, Invert => False);
       end if;
 
-      Gfx.Draw_String
-        (0, 26,
-         Status_Full (Status_Full'First
-                      .. Status_Full'First + N - 1),
-         Invert => False);
-      if Status_Full'Length > Max_Chars then
-         Gfx.Draw_String
-           (0, 38,
-            Status_Full (Status_Full'First + Max_Chars
-                         .. Status_Full'Last),
-            Invert => False);
-      end if;
-
-      Gfx.Draw_String (0, 48, Rssi_Line, Invert => False);
-      Gfx.Draw_String (0, 56, "A:RST B:FLIP C:BLK", Invert => False);
+      Gfx.Draw_String (0, 24, Rx_Line, Invert => False);
+      Gfx.Draw_String (0, 34, Seq_Line, Invert => False);
+      Gfx.Draw_String (0, 44, Rssi_Line, Invert => False);
+      Gfx.Draw_String (0, 54, "A:RST B:FLIP C:BLK", Invert => False);
 
       if Was_Flipped then
          SH1107_Driver.Set_Flip (Display, OLED_Port, True, St);
@@ -221,13 +278,16 @@ begin
    Refresh_Display;
    OLED_Ready := (OLED_St = SH1107_Driver.Ok);
 
-   --  Start USB early so /dev/ttyACM0 enumerates cleanly.
+   --  Start USB early so /dev/ttyACM0 enumerates cleanly.  Keep polling for
+   --  one second before any serial write: the host debounces connect for
+   --  about 100 ms and then resets the port, which clears endpoint buffers.
    if USB_Ready then
       USB_Stack.Start;
-      for Settle in 1 .. 50 loop
+      for Settle in 1 .. 500 loop
          USB_Stack.Poll;
          delay until Clock + Milliseconds (2);
       end loop;
+      Serial_Enabled := True;
    end if;
 
    --  Step 1: SPI1 bus setup.
@@ -245,93 +305,32 @@ begin
    Log ("STEP 2: RADIO");
    USB_Stack.Poll;
    SX1231_Driver.Initialize (Radio, Radio_Bus, Config, Radio_Init_St);
-   Init_Done := True;
    Radio_Ok := Radio_Init_St = SX1231_Driver.Ok;
    Set_Step ("INIT DONE");
-   Refresh_Display;
+   if not (Radio_Ok
+           and then SX1231_Driver.Is_Payload_Ready (Radio, Radio_Bus))
+   then
+      Refresh_Display;
+   end if;
    Log ("Status=" & Radio_Init_St'Image);
    USB_Stack.Poll;
    OLED_Ready := (OLED_St = SH1107_Driver.Ok
                   and then Flush_St = SH1107_Driver.Ok);
 
+   if Serial_Enabled then
+      Send ("BOOT | Role=RX | OLED=" & OLED_St'Image
+            & " | Status=" & Radio_Init_St'Image & CRLF);
+   end if;
+
+   Next_Stat := Clock + Seconds (5);
    Next_Sample := Clock + Milliseconds (20);
+   Next_Display := Clock + Milliseconds (250);
    Next_OLED_Retry := Clock + Milliseconds (500);
 
    loop
       USB_Stack.Poll;
 
-      declare
-         DTE : constant Boolean :=
-           Serial_Port.List_Ctrl_State.DTE_Is_Present;
-      begin
-         if DTE and then not Prev_DTE then
-            Send ("BOOT | Role=RX | OLED=" & OLED_St'Image
-                  & " | Status=" & Radio_Init_St'Image & CRLF);
-         end if;
-         Prev_DTE := DTE;
-      end;
-
-      if not OLED_Ready and then Clock >= Next_OLED_Retry then
-         Next_OLED_Retry := Clock + Milliseconds (500);
-         SH1107_Driver.Init (Display, OLED_Port, OLED_St);
-         Refresh_Display;
-         OLED_Ready := (OLED_St = SH1107_Driver.Ok
-                        and then Flush_St = SH1107_Driver.Ok);
-      end if;
-
-      if Clock >= Next_Sample then
-         Next_Sample := Next_Sample + Milliseconds (20);
-         declare
-            Cur_A : constant Boolean := not Btn_A.Get;
-            Cur_B : constant Boolean := not Btn_B.Get;
-            Cur_C : constant Boolean := not Btn_C.Get;
-         begin
-            if Cur_A and then not Prev_A then
-               Rx_Count := 0;
-               Has_Message := False;
-               Last_Len := 0;
-               Last_Message := [others => ' '];
-               Refresh_Display;
-            end if;
-
-            if Cur_B and then not Prev_B then
-               declare
-                  Target : constant Boolean :=
-                    not SH1107_Driver.Flipped (Display);
-                  St : SH1107_Driver.Write_Status :=
-                    SH1107_Driver.Ok;
-               begin
-                  SH1107_Driver.Set_Flip
-                    (Display, OLED_Port, Target, St);
-                  if St = SH1107_Driver.Ok then
-                     SH1107_Driver.Flush
-                       (Display, OLED_Port, St);
-                  end if;
-               end;
-            end if;
-
-            if Cur_C and then not Prev_C then
-               declare
-                  Target : constant Boolean :=
-                    not SH1107_Driver.Blank (Display);
-                  St : SH1107_Driver.Write_Status :=
-                    SH1107_Driver.Ok;
-               begin
-                  SH1107_Driver.Set_Blank
-                    (Display, OLED_Port, Target, St);
-                  if St = SH1107_Driver.Ok and then not Target then
-                     SH1107_Driver.Flush
-                       (Display, OLED_Port, St);
-                  end if;
-               end;
-            end if;
-
-            Prev_A := Cur_A;
-            Prev_B := Cur_B;
-            Prev_C := Cur_C;
-         end;
-      end if;
-
+      --  Receive first: drain the single-slot FIFO before any display work.
       if Radio_Ok
         and then SX1231_Driver.Is_Payload_Ready (Radio, Radio_Bus)
       then
@@ -340,33 +339,179 @@ begin
          if Rx_St = SX1231_Driver.Ok then
             Radio_Ok := True;
             Last_Rssi_dBm := SX1231_Driver.Last_RSSI_dBm (Radio);
-            Rx_Count := Rx_Count + 1;
+            Rx_Total := Rx_Total + 1;
+
+            Rssi_Sum := Rssi_Sum + Accum (Last_Rssi_dBm);
+            if Rssi_Count = 0 then
+               Rssi_Min := Accum (Last_Rssi_dBm);
+               Rssi_Max := Accum (Last_Rssi_dBm);
+            else
+               if Accum (Last_Rssi_dBm) < Rssi_Min then
+                  Rssi_Min := Accum (Last_Rssi_dBm);
+               end if;
+               if Accum (Last_Rssi_dBm) > Rssi_Max then
+                  Rssi_Max := Accum (Last_Rssi_dBm);
+               end if;
+            end if;
+            Rssi_Count := Rssi_Count + 1;
+
             declare
                N : constant Natural :=
                  Natural'Min (Natural (Payload_Len), 19);
+               Rec : String (1 .. 64) := [others => ' '];
             begin
                Last_Message := [others => ' '];
+               for I in 1 .. Natural (Payload_Len) loop
+                  Rec (I) := Character'Val (Natural (Payload (I)));
+               end loop;
                for I in 1 .. N loop
-                  Last_Message (I) :=
-                    Character'Val (Natural (Payload (I)));
+                  Last_Message (I) := Rec (I);
                end loop;
                Last_Len := N;
                Has_Message := True;
-            end;
-            LED.Toggle;
-            Refresh_Display;
-            if Serial_Port.List_Ctrl_State.DTE_Is_Present then
-               Send ("[RX] ");
-               if Last_Len > 0 then
-                  Send (Last_Message (1 .. Last_Len));
+
+               if Natural (Payload_Len) > 0 then
+                  declare
+                     Found : Boolean;
+                     Recv  : constant Seq_Number :=
+                       Parse_Seq (Rec (1 .. Natural (Payload_Len)), Found);
+                  begin
+                     if not Found then
+                        Unparsed_Total := Unparsed_Total + 1;
+                     elsif not Seq_Valid then
+                        Last_Seq := Recv;
+                        Seq_Valid := True;
+                     elsif Recv = Last_Seq then
+                        Dup_Total := Dup_Total + 1;
+                     else
+                        declare
+                           Expected : constant Seq_Number := Last_Seq + 1;
+                           Gap      : constant Seq_Number :=
+                             Recv - Expected;
+                        begin
+                           if Recv /= Expected then
+                              if Natural (Gap) in 1 .. 1000 then
+                                 Lost_Total :=
+                                   Lost_Total + Accum (Natural (Gap));
+                                 Log ("LOSS," & Trim_LL (Uptime_Ms) & ","
+                                      & Trim_LL (Accum (Natural (Expected)))
+                                      & ","
+                                      & Trim_LL (Accum (Natural (Recv)))
+                                      & ","
+                                      & Trim_LL (Accum (Natural (Gap))));
+                              else
+                                 Log ("RESYNC," & Trim_LL (Uptime_Ms) & ","
+                                      & Trim_LL (Accum (Natural (Last_Seq)))
+                                      & ","
+                                      & Trim_LL (Accum (Natural (Recv))));
+                              end if;
+                           end if;
+                           Last_Seq := Recv;
+                        end;
+                     end if;
+                  end;
+               else
+                  Unparsed_Total := Unparsed_Total + 1;
                end if;
-               Send (" | RSSI=" & Trim_Int (Last_Rssi_dBm)
-                     & "dBm" & CRLF);
-            end if;
+            end;
+
+            LED.Toggle;
+            Display_Dirty := True;
          else
             Radio_Ok := False;
-            Refresh_Display;
+            Display_Dirty := True;
          end if;
       end if;
+
+      --  Periodic statistics line, every 5 s on an absolute schedule.
+      if Clock >= Next_Stat then
+         Next_Stat := Next_Stat + Seconds (5);
+         Emit_Stat;
+      end if;
+
+      --  Display and buttons wait while a packet is pending.
+      if not (Radio_Ok
+              and then SX1231_Driver.Is_Payload_Ready (Radio, Radio_Bus))
+      then
+         if Clock >= Next_Sample then
+            Next_Sample := Clock + Milliseconds (20);
+            declare
+               Cur_A : constant Boolean := not Btn_A.Get;
+               Cur_B : constant Boolean := not Btn_B.Get;
+               Cur_C : constant Boolean := not Btn_C.Get;
+            begin
+               if Cur_A and then not Prev_A then
+                  Rx_Total := 0;
+                  Lost_Total := 0;
+                  Dup_Total := 0;
+                  Unparsed_Total := 0;
+                  Last_Seq := 0;
+                  Seq_Valid := False;
+                  Rssi_Min := 0;
+                  Rssi_Max := 0;
+                  Rssi_Sum := 0;
+                  Rssi_Count := 0;
+                  Last_Rssi_dBm := 0;
+                  Has_Message := False;
+                  Last_Len := 0;
+                  Last_Message := [others => ' '];
+                  Display_Dirty := True;
+               end if;
+
+               if Cur_B and then not Prev_B then
+                  declare
+                     Target : constant Boolean :=
+                       not SH1107_Driver.Flipped (Display);
+                     St : SH1107_Driver.Write_Status :=
+                       SH1107_Driver.Ok;
+                  begin
+                     SH1107_Driver.Set_Flip
+                       (Display, OLED_Port, Target, St);
+                     if St = SH1107_Driver.Ok then
+                        SH1107_Driver.Flush
+                          (Display, OLED_Port, St);
+                     end if;
+                  end;
+               end if;
+
+               if Cur_C and then not Prev_C then
+                  declare
+                     Target : constant Boolean :=
+                       not SH1107_Driver.Blank (Display);
+                     St : SH1107_Driver.Write_Status :=
+                       SH1107_Driver.Ok;
+                  begin
+                     SH1107_Driver.Set_Blank
+                       (Display, OLED_Port, Target, St);
+                     if St = SH1107_Driver.Ok and then not Target then
+                        SH1107_Driver.Flush
+                          (Display, OLED_Port, St);
+                     end if;
+                  end;
+               end if;
+
+               Prev_A := Cur_A;
+               Prev_B := Cur_B;
+               Prev_C := Cur_C;
+            end;
+         end if;
+
+         if not OLED_Ready and then Clock >= Next_OLED_Retry then
+            Next_OLED_Retry := Clock + Milliseconds (500);
+            SH1107_Driver.Init (Display, OLED_Port, OLED_St);
+            Refresh_Display;
+            OLED_Ready := (OLED_St = SH1107_Driver.Ok
+                           and then Flush_St = SH1107_Driver.Ok);
+            Display_Dirty := False;
+         end if;
+
+         if Display_Dirty and then Clock >= Next_Display then
+            Next_Display := Clock + Milliseconds (250);
+            Refresh_Display;
+            Display_Dirty := False;
+         end if;
+      end if;
+
+      delay until Clock + Milliseconds (5);
    end loop;
 end Radio_Rx;

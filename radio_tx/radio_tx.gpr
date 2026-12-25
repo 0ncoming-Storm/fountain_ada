@@ -18,7 +18,10 @@ project Radio_Tx is
    end Compiler;
 
    package Linker is
-      for Default_Switches ("Ada") use Rp2040_App_Boot.Linker_Switches;
+      --  Give the core 0 stack 8 KB so main and the radio call chain
+      --  never overlap the interrupt stack.
+      for Default_Switches ("Ada") use
+        Rp2040_App_Boot.Linker_Switches & ("-Wl,--defsym=__stack_size=8192");
    end Linker;
 
    package Builder is
