@@ -69,6 +69,7 @@ package SX1231_Driver is
       LBT_Threshold_dBm : Integer := -85;
       LBT_Timeout_Ms    : Natural := 50;
       AES_Enabled       : Boolean := False;
+      AES_Key           : AES_128_Key := [others => 0];
    end record;
 
    type Radio is tagged limited private;
@@ -86,6 +87,26 @@ package SX1231_Driver is
               and then Last_RSSI_dBm (R) = -127
            else
               Current_Mode (R) = Unknown);
+
+   --  Write the 128-bit AES key into the key registers. On success the
+   --  mode is unchanged; on a bus failure the true chip mode cannot be
+   --  known, so Current_Mode becomes Unknown and Initialize must be
+   --  called again.
+   procedure Set_AES_Key
+     (R      : in out Radio;
+      Bus    : in out Radio_Bus'Class;
+      Key    : AES_128_Key;
+      Status : out Status_Code)
+   with Global => null,
+        Pre'Class => Current_Mode (R) /= TX,
+        Post =>
+          Status in Status_Code'(Ok) | Status_Code'(Err_SPI_Fault)
+          and then
+            (if Status = Status_Code'(Ok) then
+                Current_Mode (R) = Current_Mode (R)'Old)
+          and then
+            (if Status = Status_Code'(Err_SPI_Fault) then
+                Current_Mode (R) = Unknown);
 
    --  Listen-before-talk check, FIFO burst write, TX, then unconditional
    --  PA and DIO cleanup back to RX. Status reports the root cause of a

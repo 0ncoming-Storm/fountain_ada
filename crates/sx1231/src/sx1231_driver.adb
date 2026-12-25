@@ -266,7 +266,7 @@ package body SX1231_Driver is
       Step_Write (Reg_Test_Dagc, 16#30#);
       Step_Write (Reg_Test_Lna, 16#2D#);
       Step_Write (Reg_Preamble_Msb, 16#00#);
-      Step_Write (Reg_Preamble_Lsb, 16#04#);
+      Step_Write (Reg_Preamble_Lsb, 16#08#);
       Step_Write (Reg_Sync_Config, 16#98#);
       Step_Write (Reg_Sync_Value_1, 16#2D#);
       Step_Write (Reg_Sync_Value_2, 16#D4#);
@@ -280,6 +280,18 @@ package body SX1231_Driver is
       Step_Write
         (Reg_Packet_Config_2,
          (if Config.AES_Enabled then 16#03# else 16#02#));
+      --  Reload the AES key whenever encryption is enabled; the chip
+      --  loses the key registers on reset.
+      if Config.AES_Enabled and then not Fault then
+         declare
+            St : Bus_Status;
+         begin
+            Burst_Write (Bus, Reg_Aes_Key_1, Config.AES_Key, St);
+            if St /= Bus_Status'(Ok) then
+               Fault := True;
+            end if;
+         end;
+      end if;
       Step_Write (Reg_Test_Pa1, 16#55#);
       Step_Write (Reg_Test_Pa2, 16#70#);
       Step_Write (Reg_Ocp, 16#1A#);
@@ -292,6 +304,23 @@ package body SX1231_Driver is
          R.Mode := RX;
       end if;
    end Initialize;
+
+   procedure Set_AES_Key
+     (R      : in out Radio;
+      Bus    : in out Radio_Bus'Class;
+      Key    : AES_128_Key;
+      Status : out Status_Code)
+   is
+      St : Bus_Status;
+   begin
+      Burst_Write (Bus, Reg_Aes_Key_1, Key, St);
+      if St = Bus_Status'(Ok) then
+         Status := Status_Code'(Ok);
+      else
+         R.Mode := Unknown;
+         Status := Err_SPI_Fault;
+      end if;
+   end Set_AES_Key;
 
    function Is_Payload_Ready
      (R   : in out Radio;
