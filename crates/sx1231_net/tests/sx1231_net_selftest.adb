@@ -8,6 +8,8 @@ with SX1231_Net.Frame_Codec; use SX1231_Net.Frame_Codec;
 procedure SX1231_Net_Selftest is
 
    use type Interfaces.Unsigned_8;
+   use type SX1231_Codec.U64;
+   Broadcast_Addr : constant U8 := 16#FF#;
 
    procedure Check (Condition : Boolean; Message : String) is
    begin
@@ -224,8 +226,703 @@ procedure SX1231_Net_Selftest is
       Put_Line ("PASS dedupe");
    end Test_Dedupe;
 
+   --  Deterministic fake radio medium for the link-layer scenarios.
+
+   Max_Wire : constant := 64;
+
+   type Wire_Frame is record
+      Dest : U8 := 0;
+      Buf  : Frame_Buffer := [others => 0];
+      Len  : Natural := 0;
+   end record;
+
+   type Wire_Array is array (1 .. Max_Wire) of Wire_Frame;
+
+   type Medium_Type is record
+      Clock         : U64 := 0;
+      Queue         : Wire_Array :=
+        [others => (Dest => 0, Buf => [others => 0], Len => 0)];
+      Queue_Count   : Natural := 0;
+      Data_Attempts : Natural := 0;
+      Data_On_Air   : Natural := 0;
+      Ack_Attempts  : Natural := 0;
+      Ack_On_Air    : Natural := 0;
+      Drop_Data     : Natural := 0;
+      Drop_Ack      : Natural := 0;
+      Fault_Data    : Natural := 0;
+      Fault_Ack     : Natural := 0;
+      All_Busy      : Boolean := False;
+      Last_Data     : Frame_Buffer := [others => 0];
+      Last_Data_Len : Natural := 0;
+   end record;
+
+   type Medium_Access is access all Medium_Type;
+
+   type Fake_Radio is limited new Link_Radio with record
+      M    : Medium_Access := null;
+      Addr : U8 := 0;
+   end record;
+
+   overriding procedure Send_Frame
+     (L     : in out Fake_Radio;
+      Dest  : U8;
+      Frame : Byte_Array;
+      St    : out Tx_Result);
+
+   overriding procedure Recv_Frame
+     (L     : in out Fake_Radio;
+      Dest  : out U8;
+      Frame : out Frame_Buffer;
+      Len   : out Natural;
+      St    : out Rx_Result);
+
+   overriding function Now_Ms (L : Fake_Radio) return U64;
+
+   Shared_M : aliased Medium_Type;
+   Shared_A : aliased Fake_Radio;
+   Shared_B : aliased Fake_Radio;
+
+   procedure Reset_Medium is
+   begin
+      Shared_M := (others => <>);
+      Shared_A.M := Shared_M'Access;
+      Shared_A.Addr := 1;
+      Shared_B.M := Shared_M'Access;
+      Shared_B.Addr := 2;
+   end Reset_Medium;
+
+   procedure Enqueue
+     (M     : in out Medium_Type;
+      Dest  : U8;
+      Frame : Frame_Buffer;
+      Len   : Natural)
+   is
+   begin
+      Check (Len <= Max_Frame_Size and then M.Queue_Count < Max_Wire,
+             "medium enqueue bounds");
+      M.Queue_Count := M.Queue_Count + 1;
+      M.Queue (M.Queue_Count).Dest := Dest;
+      M.Queue (M.Queue_Count).Buf := Frame;
+      M.Queue (M.Queue_Count).Len := Len;
+   end Enqueue;
+
+   procedure Pop
+     (M     : in out Medium_Type;
+      Addr  : U8;
+      Dest  : out U8;
+      Frame : out Frame_Buffer;
+      Len   : out Natural;
+      Found : out Boolean)
+   is
+      Index : Natural := 0;
+   begin
+      Dest := 0;
+      Frame := [others => 0];
+      Len := 0;
+      for I in 1 .. M.Queue_Count loop
+         if Index = 0
+           and then (M.Queue (I).Dest = Addr
+                     or else M.Queue (I).Dest = Broadcast_Addr)
+         then
+            Index := I;
+         end if;
+      end loop;
+      if Index = 0 then
+         Found := False;
+         return;
+      end if;
+      Dest := M.Queue (Index).Dest;
+      Frame := M.Queue (Index).Buf;
+      Len := M.Queue (Index).Len;
+      if Index < M.Queue_Count then
+         for J in Index .. M.Queue_Count - 1 loop
+            M.Queue (J) := M.Queue (J + 1);
+         end loop;
+      end if;
+      M.Queue_Count := M.Queue_Count - 1;
+      Found := True;
+   end Pop;
+
+   procedure Medium_Send
+     (M     : in out Medium_Type;
+      Dest  : U8;
+      Frame : Byte_Array;
+      St    : out Tx_Result)
+   is
+      Buf    : Frame_Buffer := [others => 0];
+      Len    : constant Natural := Frame'Length;
+      Is_Ack : Boolean := False;
+   begin
+      St := Tx_Error;
+      if Len = 0 or else Len > Max_Frame_Size then
+         return;
+      end if;
+      for I in 1 .. Len loop
+         Buf (I) := Frame (Frame'First + (I - 1));
+      end loop;
+      Is_Ack := (Buf (Header_Ctrl_Index) and Ctrl_Kind_Mask) /= 0;
+      if Is_Ack then
+         M.Ack_Attempts := M.Ack_Attempts + 1;
+         if M.All_Busy then
+            St := Tx_Channel_Busy;
+            return;
+         elsif M.Fault_Ack > 0 then
+            M.Fault_Ack := M.Fault_Ack - 1;
+            St := Tx_Fault;
+            return;
+         elsif M.Drop_Ack > 0 then
+            M.Drop_Ack := M.Drop_Ack - 1;
+            St := Tx_Sent;
+            return;
+         else
+            Enqueue (M, Dest, Buf, Len);
+            M.Ack_On_Air := M.Ack_On_Air + 1;
+            St := Tx_Sent;
+         end if;
+      else
+         M.Data_Attempts := M.Data_Attempts + 1;
+         if M.All_Busy then
+            St := Tx_Channel_Busy;
+            return;
+         elsif M.Fault_Data > 0 then
+            M.Fault_Data := M.Fault_Data - 1;
+            St := Tx_Fault;
+            return;
+         elsif M.Drop_Data > 0 then
+            M.Drop_Data := M.Drop_Data - 1;
+            St := Tx_Sent;
+            return;
+         else
+            Enqueue (M, Dest, Buf, Len);
+            M.Data_On_Air := M.Data_On_Air + 1;
+            M.Last_Data := Buf;
+            M.Last_Data_Len := Len;
+            St := Tx_Sent;
+         end if;
+      end if;
+   end Medium_Send;
+
+   overriding procedure Send_Frame
+     (L     : in out Fake_Radio;
+      Dest  : U8;
+      Frame : Byte_Array;
+      St    : out Tx_Result)
+   is
+   begin
+      Medium_Send (L.M.all, Dest, Frame, St);
+   end Send_Frame;
+
+   overriding procedure Recv_Frame
+     (L     : in out Fake_Radio;
+      Dest  : out U8;
+      Frame : out Frame_Buffer;
+      Len   : out Natural;
+      St    : out Rx_Result)
+   is
+      Found : Boolean := False;
+   begin
+      Pop (L.M.all, L.Addr, Dest, Frame, Len, Found);
+      if Found then
+         St := Rx_Frame;
+      else
+         St := Rx_Empty;
+      end if;
+   end Recv_Frame;
+
+   overriding function Now_Ms (L : Fake_Radio) return U64 is
+   begin
+      return L.M.all.Clock;
+   end Now_Ms;
+
+   procedure Inject
+     (M       : in out Medium_Type;
+      Dest    : U8;
+      Kind    : Frame_Kind;
+      Src     : U8;
+      Seq     : U8;
+      Payload : Byte_Array)
+   is
+      Frame  : Frame_Buffer := [others => 0];
+      Len    : Natural := 0;
+      Enc_Ok : Boolean := False;
+   begin
+      Encode_Frame (Kind, Src, Seq, Payload, Frame, Len, Enc_Ok);
+      Check (Enc_Ok, "inject encode");
+      Enqueue (M, Dest, Frame, Len);
+   end Inject;
+
+   procedure Configure_Link
+     (L     : in out Link;
+      Node  : U8;
+      Max_A : Natural := 3;
+      Window : Natural := 30;
+      Gap   : Natural := 5)
+   is
+      Cfg : constant Net_Config :=
+        (Node_Addr      => Node,
+         Broadcast_Addr => 16#FF#,
+         Ack_Window_Ms  => Window,
+         Max_Attempts   => Max_A,
+         Retry_Gap_Ms   => Gap);
+   begin
+      L.Configure (Cfg);
+   end Configure_Link;
+
+   procedure Fetch_Expect
+     (L       : in out Link;
+      Src     : U8;
+      Payload : Byte_Array;
+      Msg     : String)
+   is
+      GSrc : U8 := 0;
+      Buf  : Net_Buffer := [others => 0];
+      GLen : Net_Length := 0;
+      FSt  : Fetch_Status := No_Data;
+   begin
+      Get_Received (L, GSrc, Buf, GLen, FSt);
+      Check (FSt = Fetched, Msg & " fetched");
+      Check (GSrc = Src and then GLen = Payload'Length, Msg & " header");
+      Check ((for all I in 1 .. Payload'Length =>
+                Buf (I) = Payload (Payload'First + (I - 1))),
+             Msg & " payload");
+   end Fetch_Expect;
+
+   procedure Fetch_Empty (L : in out Link; Msg : String) is
+      GSrc : U8 := 0;
+      Buf  : Net_Buffer := [others => 0];
+      GLen : Net_Length := 0;
+      FSt  : Fetch_Status := Fetched;
+   begin
+      Get_Received (L, GSrc, Buf, GLen, FSt);
+      Check (FSt = No_Data, Msg & " no second payload");
+   end Fetch_Empty;
+
+   procedure Test_Clean_Delivery is
+      LA    : Link;
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      St    : Submit_Status := Submitted;
+      P     : constant Byte_Array (1 .. 5) := [65, 66, 67, 68, 69];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Configure_Link (LB, 2);
+
+      Start_Send (LA, 2, P, St);
+      Check (St = Submitted, "clean submitted");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Send_Result (LA) = Pending,
+             "clean send pending");
+      Check (Shared_M.Data_Attempts = 1 and then Shared_M.Data_On_Air = 1
+             and then Shared_M.Ack_Attempts = 0, "clean one data frame sent");
+
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "clean data received");
+      Check (Shared_M.Ack_Attempts = 1 and then Shared_M.Ack_On_Air = 1,
+             "clean receiver one ack");
+      Fetch_Expect (LB, 1, P, "clean");
+      Fetch_Empty (LB, "clean");
+
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Delivered,
+             "clean delivered");
+      Check (Shared_M.Data_Attempts = 1 and then Shared_M.Data_On_Air = 1
+             and then Shared_M.Ack_On_Air = 1, "clean exact frame count");
+      Put_Line ("PASS clean delivery");
+   end Test_Clean_Delivery;
+
+   procedure Test_Data_Drop_Once is
+      LA    : Link;
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      St    : Submit_Status := Submitted;
+      P     : constant Byte_Array (1 .. 3) := [16#11#, 16#22#, 16#33#];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Configure_Link (LB, 2);
+      Shared_M.Drop_Data := 1;
+
+      Start_Send (LA, 2, P, St);
+      Check (St = Submitted, "drop submitted");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Send_Result (LA) = Pending,
+             "drop attempt one pending");
+      Check (Shared_M.Data_Attempts = 1 and then Shared_M.Data_On_Air = 0,
+             "drop attempt one lost");
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Nothing, "drop receiver sees nothing");
+      Fetch_Empty (LB, "drop");
+
+      Shared_M.Clock := Shared_M.Clock + 31;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_Attempts = 1,
+             "drop timeout enters retry gap");
+      Shared_M.Clock := Shared_M.Clock + 5;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_Attempts = 2
+             and then Shared_M.Data_On_Air = 1, "drop retry sent");
+
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "drop receiver receives retry");
+      Fetch_Expect (LB, 1, P, "drop");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Delivered,
+             "drop delivered after two attempts");
+      Check (Shared_M.Data_Attempts = 2 and then Shared_M.Data_On_Air = 1
+             and then Shared_M.Ack_On_Air = 1, "drop exact counts");
+      Put_Line ("PASS data drop retry");
+   end Test_Data_Drop_Once;
+
+   procedure Test_Ack_Drop_Once is
+      LA    : Link;
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      St    : Submit_Status := Submitted;
+      P     : constant Byte_Array (1 .. 2) := [16#AA#, 16#BB#];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Configure_Link (LB, 2);
+      Shared_M.Drop_Ack := 1;
+
+      Start_Send (LA, 2, P, St);
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_On_Air = 1, "ack drop data sent");
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ack drop data received");
+      Check (Shared_M.Ack_Attempts = 1 and then Shared_M.Ack_On_Air = 0,
+             "ack drop first ack lost");
+      Fetch_Expect (LB, 1, P, "ack drop");
+
+      Shared_M.Clock := Shared_M.Clock + 31;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing, "ack drop sender waits retry gap");
+      Shared_M.Clock := Shared_M.Clock + 5;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_On_Air = 2,
+             "ack drop sender retransmits");
+
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Duplicate_Dropped, "ack drop receiver duplicate");
+      Check (Shared_M.Ack_Attempts = 2 and then Shared_M.Ack_On_Air = 1,
+             "ack drop receiver re-acks");
+      Fetch_Empty (LB, "ack drop");
+
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Delivered,
+             "ack drop sender delivered");
+      Check (Shared_M.Data_Attempts = 2 and then Shared_M.Data_On_Air = 2,
+             "ack drop exact data counts");
+      Put_Line ("PASS ack drop duplicate");
+   end Test_Ack_Drop_Once;
+
+   procedure Test_All_Dropped is
+      LA    : Link;
+      Ev    : Link_Event := Nothing;
+      St    : Submit_Status := Submitted;
+      P     : constant Byte_Array (1 .. 1) := [16#55#];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1, Max_A => 3);
+      Shared_M.Drop_Data := 3;
+
+      Start_Send (LA, 2, P, St);
+      Check (St = Submitted, "all dropped submitted");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_Attempts = 1,
+             "all dropped attempt one");
+
+      for Attempt in 2 .. 3 loop
+         Shared_M.Clock := Shared_M.Clock + 31;
+         LA.Service (Shared_A, Ev);
+         Check (Ev = Nothing, "all dropped timeout");
+         Shared_M.Clock := Shared_M.Clock + 5;
+         LA.Service (Shared_A, Ev);
+         Check (Ev = Nothing and then Shared_M.Data_Attempts = Attempt,
+                "all dropped retry attempt");
+      end loop;
+
+      Shared_M.Clock := Shared_M.Clock + 31;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = No_Ack,
+             "all dropped no ack result");
+      Check (Shared_M.Data_Attempts = 3 and then Shared_M.Data_On_Air = 0,
+             "all dropped exact max attempts");
+      Put_Line ("PASS all attempts dropped");
+   end Test_All_Dropped;
+
+   procedure Test_Channel_Busy is
+      LA    : Link;
+      Ev    : Link_Event := Nothing;
+      St    : Submit_Status := Submitted;
+      P     : constant Byte_Array (1 .. 1) := [16#77#];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1, Max_A => 3);
+      Shared_M.All_Busy := True;
+
+      Start_Send (LA, 2, P, St);
+      Check (St = Submitted, "busy submitted");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Send_Result (LA) = Pending
+             and then Shared_M.Data_Attempts = 1, "busy first attempt");
+      Shared_M.Clock := Shared_M.Clock + 5;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_Attempts = 2,
+             "busy second attempt");
+      Shared_M.Clock := Shared_M.Clock + 5;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Channel_Busy,
+             "busy result");
+      Check (Shared_M.Data_Attempts = 3 and then Shared_M.Data_On_Air = 0
+             and then Shared_M.Ack_On_Air = 0, "busy zero frames on air");
+      Put_Line ("PASS channel busy");
+   end Test_Channel_Busy;
+
+   procedure Test_Radio_Fault is
+      LA    : Link;
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      St    : Submit_Status := Submitted;
+      P1    : constant Byte_Array (1 .. 2) := [16#01#, 16#02#];
+      P2    : constant Byte_Array (1 .. 2) := [16#03#, 16#04#];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Configure_Link (LB, 2);
+
+      Start_Send (LA, 2, P1, St);
+      Check (St = Submitted, "fault submitted");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_On_Air = 1, "fault first send");
+      Shared_M.Drop_Ack := 1;
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "fault receiver got data");
+      Fetch_Expect (LB, 1, P1, "fault");
+      Check (Shared_M.Ack_On_Air = 0, "fault ack dropped");
+
+      Shared_M.Clock := Shared_M.Clock + 31;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing, "fault retry gap");
+      Shared_M.Clock := Shared_M.Clock + 5;
+      Shared_M.Fault_Data := 1;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Err_Radio,
+             "fault mid exchange error");
+      Check (Shared_M.Data_Attempts = 2 and then Shared_M.Data_On_Air = 1,
+             "fault second send failed");
+
+      Start_Send (LA, 2, P2, St);
+      Check (St = Err_Radio_Fault, "fault refuses send");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Send_Result (LA) = Err_Radio,
+             "fault stays in radio error");
+
+      Reinitialize (LA);
+      Check (Send_Result (LA) = Pending, "fault reinitialize clears");
+      Start_Send (LA, 2, P2, St);
+      Check (St = Submitted, "fault send accepted after reinitialize");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_On_Air = 2,
+             "fault recovery data sent");
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "fault recovery data received");
+      Fetch_Expect (LB, 1, P2, "fault recovery");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Delivered,
+             "fault recovery delivered");
+      Put_Line ("PASS radio fault recover");
+   end Test_Radio_Fault;
+
+   procedure Test_Broadcast is
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      P     : constant Byte_Array (1 .. 4) := [16#DE#, 16#AD#, 16#BE#, 16#EF#];
+      Empty : constant Byte_Array (1 .. 0) := [others => 0];
+   begin
+      Reset_Medium;
+      Configure_Link (LB, 2);
+      Inject (Shared_M, Broadcast_Addr, Data_Frame, 1, 0, P);
+
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "broadcast delivered");
+      Check (Shared_M.Ack_Attempts = 0 and then Shared_M.Ack_On_Air = 0
+             and then Shared_M.Data_On_Air = 0, "broadcast zero ack emitted");
+      Fetch_Expect (LB, 1, P, "broadcast");
+      Fetch_Empty (LB, "broadcast");
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Nothing, "broadcast idle after delivery");
+      Inject (Shared_M, Broadcast_Addr, Data_Frame, 1, 0, Empty);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Duplicate_Dropped and then Shared_M.Ack_Attempts = 0,
+             "broadcast duplicate dropped without ack");
+      Fetch_Empty (LB, "broadcast duplicate");
+      Put_Line ("PASS broadcast data");
+   end Test_Broadcast;
+
+   procedure Test_Wraparound is
+      LA    : Link;
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      St    : Submit_Status := Submitted;
+      P     : Byte_Array (1 .. 1) := [0];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Configure_Link (LB, 2);
+
+      for Seq in 0 .. 255 loop
+         P (1) := U8 (Seq);
+         Start_Send (LA, 2, P, St);
+         Check (St = Submitted, "wrap submitted");
+         LA.Service (Shared_A, Ev);
+         Check (Ev = Nothing, "wrap sent");
+         Check (Shared_M.Last_Data (Header_Seq_Index) = U8 (Seq), "wrap seq");
+         LB.Service (Shared_B, Ev);
+         Check (Ev = Data_Received, "wrap delivered at receiver");
+         Fetch_Expect (LB, 1, P, "wrap");
+         LA.Service (Shared_A, Ev);
+         Check (Ev = Send_Completed and then Send_Result (LA) = Delivered,
+                "wrap acknowledged");
+      end loop;
+
+      --  Next sequence number wraps 255 -> 0.
+      P (1) := 16#A5#;
+      Start_Send (LA, 2, P, St);
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Last_Data (Header_Seq_Index) = 0,
+             "wrap sender 255 to 0");
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "wrap frame 0 delivered");
+      Fetch_Expect (LB, 1, P, "wrap");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Delivered,
+             "wrap frame 0 acknowledged");
+
+      --  A straggler with Seq 255 is now 1 behind Last_Seq 0 and must be
+      --  dropped as a duplicate.
+      Inject (Shared_M, 2, Data_Frame, 1, 255, P);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Duplicate_Dropped, "wrap duplicate 255 after 0");
+      Fetch_Empty (LB, "wrap duplicate");
+      Put_Line ("PASS sequence wraparound");
+   end Test_Wraparound;
+
+   procedure Test_Dedupe_Window is
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      P     : Byte_Array (1 .. 1) := [0];
+   begin
+      Reset_Medium;
+      Configure_Link (LB, 2);
+
+      P (1) := 100;
+      Inject (Shared_M, 2, Data_Frame, 1, 100, P);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "window first delivered");
+      Fetch_Expect (LB, 1, P, "window");
+
+      P (1) := 90;
+      Inject (Shared_M, 2, Data_Frame, 1, 90, P);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Duplicate_Dropped, "window inside straggler duplicate");
+      Fetch_Empty (LB, "window inside");
+
+      P (1) := 80;
+      Inject (Shared_M, 2, Data_Frame, 1, 80, P);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "window outside old frame new");
+      Fetch_Expect (LB, 1, P, "window outside");
+      Put_Line ("PASS dedupe window");
+   end Test_Dedupe_Window;
+
+   procedure Test_Peer_Eviction is
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      P     : Byte_Array (1 .. 1) := [0];
+   begin
+      Reset_Medium;
+      Configure_Link (LB, 2);
+
+      for Peer in 1 .. 8 loop
+         P (1) := U8 (Peer);
+         Inject (Shared_M, 2, Data_Frame, U8 (Peer), 0, P);
+         LB.Service (Shared_B, Ev);
+         Check (Ev = Data_Received, "evict fill peer");
+         Fetch_Expect (LB, U8 (Peer), P, "evict fill");
+      end loop;
+
+      P (1) := 9;
+      Inject (Shared_M, 2, Data_Frame, 9, 0, P);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "evict ninth peer");
+      Fetch_Expect (LB, 9, P, "evict ninth");
+
+      --  Peer 2 is still tracked after peer 1 was evicted.
+      P (1) := 2;
+      Inject (Shared_M, 2, Data_Frame, 2, 0, P);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Duplicate_Dropped, "evict peer 2 still duplicate");
+      Fetch_Empty (LB, "evict peer 2");
+
+      --  Peer 1 was evicted, so its old frame is new again.
+      P (1) := 1;
+      Inject (Shared_M, 2, Data_Frame, 1, 0, P);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "evict peer 1 evicted is new");
+      Fetch_Expect (LB, 1, P, "evict peer 1");
+      Put_Line ("PASS peer eviction");
+   end Test_Peer_Eviction;
+
+   procedure Test_Late_Ack is
+      LA      : Link;
+      LB      : Link;
+      Ev      : Link_Event := Nothing;
+      St      : Submit_Status := Submitted;
+      P       : constant Byte_Array (1 .. 1) := [16#42#];
+      Empty   : constant Byte_Array (1 .. 0) := [others => 0];
+      D_Bef   : Natural := 0;
+      A_Bef   : Natural := 0;
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Configure_Link (LB, 2);
+
+      Start_Send (LA, 2, P, St);
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing, "late ack send");
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "late ack receive");
+      Fetch_Expect (LB, 1, P, "late ack");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Delivered,
+             "late ack delivered first");
+      D_Bef := Shared_M.Data_Attempts;
+      A_Bef := Shared_M.Ack_Attempts;
+
+      Inject (Shared_M, 1, Ack_Frame, 2, 0, Empty);
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Send_Result (LA) = Delivered,
+             "late ack ignored");
+      Check (Shared_M.Data_Attempts = D_Bef and then Shared_M.Ack_Attempts = A_Bef,
+             "late ack causes no sends");
+      Put_Line ("PASS late ack ignored");
+   end Test_Late_Ack;
+
 begin
    Test_Frame_Codec;
    Test_Dedupe;
+   Test_Clean_Delivery;
+   Test_Data_Drop_Once;
+   Test_Ack_Drop_Once;
+   Test_All_Dropped;
+   Test_Channel_Busy;
+   Test_Radio_Fault;
+   Test_Broadcast;
+   Test_Wraparound;
+   Test_Dedupe_Window;
+   Test_Peer_Eviction;
+   Test_Late_Ack;
    Put_Line ("SELFTEST OK");
 end SX1231_Net_Selftest;
