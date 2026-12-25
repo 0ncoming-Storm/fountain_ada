@@ -2,3 +2,6 @@
 /bin/
 /alire/
 /config/
+/radio_raw.log
+/radio_stats.csv
+/radio_events.csv
