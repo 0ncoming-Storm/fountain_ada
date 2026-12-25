@@ -3,8 +3,6 @@ pragma SPARK_Mode (On);
 --  does not affect the proof.
 pragma Unevaluated_Use_Of_Old (Allow);
 
-with SX1231_Codec; use SX1231_Codec;
-
 package SX1231_Net.Dedupe is
 
    --  A frame is a duplicate when its Seq is at most Duplicate_Window - 1

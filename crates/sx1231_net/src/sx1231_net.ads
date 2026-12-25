@@ -3,7 +3,6 @@ pragma SPARK_Mode (On);
 with SX1231_Codec; use SX1231_Codec;
 
 package SX1231_Net is
-   pragma Elaborate_Body;
 
    use type U8;
 
@@ -61,5 +60,142 @@ package SX1231_Net is
                and then T.Entries (J).Used
              then T.Entries (I).Src /= T.Entries (J).Src
              else True))));
+
+   --  Abstract radio interface. The link engine only uses these three
+   --  operations; implementations map them to a packet radio driver.
+   --  Dest is the radio frame destination address (separate from the
+   --  net header, which carries Src for the return path).
+   type Tx_Result is (Tx_Sent, Tx_Channel_Busy, Tx_Error, Tx_Fault);
+   type Rx_Result is (Rx_Frame, Rx_Empty, Rx_Fault);
+
+   type Link_Radio is limited interface;
+
+   procedure Send_Frame
+     (L     : in out Link_Radio;
+      Dest  : U8;
+      Frame : Byte_Array;
+      St    : out Tx_Result) is abstract
+   with Global => null;
+
+   procedure Recv_Frame
+     (L     : in out Link_Radio;
+      Dest  : out U8;
+      Frame : out Frame_Buffer;
+      Len   : out Natural;
+      St    : out Rx_Result) is abstract
+   with Global => null;
+
+   function Now_Ms (L : Link_Radio) return U64 is abstract
+   with Global => null;
+
+   type Net_Config is record
+      Node_Addr      : U8 := 16#01#;
+      Broadcast_Addr : U8 := 16#FF#;
+      Ack_Window_Ms  : Natural range 1 .. 1000 := 30;
+      Max_Attempts   : Natural range 1 .. 10 := 3;
+      Retry_Gap_Ms   : Natural range 0 .. 100 := 5;
+   end record;
+
+   type Link_Event is
+     (Nothing, Data_Received, Duplicate_Dropped, Send_Completed);
+
+   type Delivery_Status is
+     (Pending, Delivered, No_Ack, Channel_Busy, Err_Radio);
+
+   type Submit_Status is
+     (Submitted, Err_Busy, Err_Too_Long, Err_Radio_Fault);
+
+   type Fetch_Status is (Fetched, No_Data);
+
+   type Link is tagged limited private;
+
+   --  Proof model: at most one acknowledged send is in flight at a time.
+   function Outstanding_Sends (L : Link) return Natural
+   with Ghost;
+
+   function Link_Invariant (L : Link) return Boolean
+   with Ghost;
+
+   procedure Configure (L : in out Link; Config : Net_Config)
+   with Global => null,
+        Post => Link_Invariant (L);
+
+   procedure Start_Send
+     (L       : in out Link;
+      Dest    : U8;
+      Payload : Byte_Array;
+      St      : out Submit_Status)
+   with Pre'Class => Link_Invariant (L)
+     and then (Payload'Last < Natural'Last
+               or else Payload'First >= 1),
+        Global => null,
+        Post =>
+          Link_Invariant (L)
+          and then Outstanding_Sends (L) <= 1
+          and then
+            (if St = Submitted then Outstanding_Sends (L) = 1);
+
+   --  Drive the link once: drain incoming frames and advance timers.
+   --  Never blocks and never calls a delay.
+   procedure Service
+     (L     : in out Link;
+      Radio : in out Link_Radio'Class;
+      Event : out Link_Event)
+   with Pre'Class => Link_Invariant (L),
+        Global => null,
+        Post =>
+          Link_Invariant (L)
+          and then Outstanding_Sends (L) <= 1;
+
+   function Send_Result (L : Link) return Delivery_Status
+   with Pre'Class => Link_Invariant (L),
+        Global => null;
+
+   procedure Get_Received
+     (L       : in out Link;
+      Src     : out U8;
+      Payload : out Net_Buffer;
+      Len     : out Net_Length;
+      St      : out Fetch_Status)
+   with Pre'Class => Link_Invariant (L),
+        Global => null,
+        Post => Link_Invariant (L);
+
+   --  Clear a radio fault so sends can be accepted again. Dedupe
+   --  history and any unread received payload are preserved.
+   procedure Reinitialize (L : in out Link)
+   with Pre'Class => Link_Invariant (L),
+        Global => null,
+        Post => Link_Invariant (L);
+
+private
+
+   type Send_State is
+     (Idle, Waiting_Ack, Retry_Gap, Delivered, Failed);
+
+   type Link is tagged limited record
+      Cfg              : Net_Config := (others => <>);
+      State            : Send_State := Idle;
+      Result           : Delivery_Status := Pending;
+      Tx_Dest          : U8 := 0;
+      Tx_Seq           : U8 := 0;
+      Next_Seq         : U8 := 0;
+      Tx_Payload       : Net_Buffer := [others => 0];
+      Tx_Len           : Net_Length := 0;
+      Attempts         : Natural range 0 .. 10 := 0;
+      Busy_Count       : Natural range 0 .. 10 := 0;
+      Attempt_Pending  : Boolean := False;
+      Sent_At          : U64 := 0;
+      Gap_Started      : U64 := 0;
+      Faulted          : Boolean := False;
+      Peers            : Peer_Table;
+      Rx_Valid         : Boolean := False;
+      Rx_Src           : U8 := 0;
+      Rx_Len           : Net_Length := 0;
+      Rx_Payload       : Net_Buffer := [others => 0];
+      Data_Pending     : Boolean := False;
+      Dup_Pending      : Boolean := False;
+      Complete_Pending : Boolean := False;
+   end record;
 
 end SX1231_Net;

@@ -1,7 +1,5 @@
 pragma SPARK_Mode (On);
 
-with SX1231_Codec; use SX1231_Codec;
-
 package SX1231_Net.Frame_Codec is
 
    type Frame_Kind is (Data_Frame, Ack_Frame);
