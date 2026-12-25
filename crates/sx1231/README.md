@@ -32,6 +32,28 @@ The crate has zero BSP, RTOS, or HAL dependencies.
   returns `Ocp_Reg = 0x0F`, `Test_Pa1 = 0x5D`, and `Test_Pa2 = 0x7C`; lower
   powers use `0x1A`, `0x55`, and `0x70`.
 
+## Radio configuration and AES
+
+`Initialize` writes the 915 MHz GFSK packet configuration. One value is a
+deliberate manual setting: the preamble length is 8 bytes
+(`Reg_Preamble_Msb = 0x00`, `Reg_Preamble_Lsb = 0x08`). Keep this value as-is;
+do not revert it to the shorter default.
+
+`Radio_Config` includes `AES_Enabled` (default `False`) and `AES_Key` (the
+128-bit `AES_128_Key`, default all-zero). AES support works as follows:
+
+- `Set_AES_Key (R, Bus, Key, Status)` writes the key registers. Its contract:
+  on `Status = Ok` the radio mode is unchanged; on a bus failure
+  `Status = Err_SPI_Fault` and `Current_Mode` becomes `Unknown`, so
+  `Initialize` must be called again. `Status` is only `Ok` or
+  `Err_SPI_Fault`.
+- `Initialize` reloads the key from `Config.AES_Key` on every call whenever
+  `Config.AES_Enabled` is set, because the chip loses the key registers on
+  reset.
+- Caution: enabling `AES_Enabled` with the default all-zero `AES_Key`
+  encrypts with an all-zero key. Callers must supply a real key before
+  enabling AES.
+
 ## Usage
 
 Implement `SX1231_Driver.Radio_Bus` for your platform, then create a `Radio`
@@ -134,9 +156,9 @@ An RP2040 HAL SPI adapter is available in the companion crate `sx1231_rp2040`.
 | Package | SPARK mode | Total checks | Unproved | Notes |
 | --- | --- | --- | --- | --- |
 | `SX1231_Codec` | On | 91 | 0 | Exact frame encode/decode success characterizations. |
-| `SX1231_Driver` | On | 201 | 0 | `Global => null` bus contracts; bounded polling loops with variants; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`. |
+| `SX1231_Driver` | On | 208 | 0 | `Global => null` bus contracts; bounded polling loops with variants; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`; `Set_AES_Key` contract and AES key reload in `Initialize`. |
 | `Is_Payload_Ready` wrapper | Off | 0 | 0 | Documented exception: SPARK forbids in-out function parameters; wrapper only calls proved `Poll_Payload_Ready` and never changes `R`. |
-| Crate total | On | 292 | 0 | GNATprove level 2 (project default), 30 s timeout. |
+| Crate total | On | 299 | 0 | GNATprove level 2 (project default), 30 s timeout. |
 
 ## License
 

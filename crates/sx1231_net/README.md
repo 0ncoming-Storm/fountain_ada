@@ -197,12 +197,15 @@ GNATprove level 2 and a 30 s timeout.
 
 | Package | SPARK mode | Proved checks | Unproved | Notes |
 | --- | --- | --- | --- | --- |
-| `SX1231_Net` | On | 52 | 0 | Sender/receiver state machine, `Outstanding_Sends <= 1`, fault/reinitialize contracts. |
-| `SX1231_Net.Frame_Codec` | On | 59 | 0 | Exact encode/decode success characterizations. |
-| `SX1231_Net.Dedupe` | On | 19 | 0 | Peer table invariant, duplicate preservation, new-frame recording. |
-| `SX1231_Net.SX1231_Link` | On | 17 | 0 | Status mapping, loop bounds, membership in `Link_Radio`. |
+| `SX1231_Net` | On | 83 | 0 | Sender/receiver state machine, `Outstanding_Sends <= 1`, fault/reinitialize contracts. |
+| `SX1231_Net.Frame_Codec` | On | 69 | 0 | Exact encode/decode success characterizations. |
+| `SX1231_Net.Dedupe` | On | 21 | 0 | Peer table invariant, duplicate preservation, new-frame recording. |
+| `SX1231_Net.SX1231_Link` | On | 30 | 0 | Status mapping, loop bounds, membership in `Link_Radio`. |
 | `Conv_Pkg` and `Glue` | Off | 0 | 0 | Documented TCB glue for bus address conversion and driver calls. |
-| Crate total | On | 210 | 0 | Full project summary including flow checks; 502 checks with the `sx1231` dependency, 0 unproved. |
+| Crate total | On | 203 | 0 | Sum of the four package rows; the canonical run with the `sx1231` dependency proves 502 checks, 0 unproved. |
+
+Counting method: each row counts every passed check reported per unit (flow
+checks plus proof checks); the crate total is the sum of its package rows.
 
 ## Out of scope
 

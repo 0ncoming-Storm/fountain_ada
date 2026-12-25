@@ -12,18 +12,21 @@ on all core crates. The proof configuration in each crate project uses a
 | `DS3231_Codec` | On | 110 | 0 | Postconditions now give exact register encoding and exact `Valid` decode characterization (BCD, 12-hour rejection, weekday 1 .. 7, calendar `Days_In_Month`). |
 | `DS3231_Driver` | On | 16 | 0 | `Global => null` on `I2C_Bus`; proved error-path postconditions for `Read_Time`, `Set_Time`, `Check_Oscillator_Stopped`, and `Init`. |
 | `SX1231_Codec` | On | 91 | 0 | Postconditions give exact `Ok` characterization for `Encode_FIFO_Frame` and `Decode_FIFO_Frame`. |
-| `SX1231_Driver` | On | 201 | 0 | `Global => null` on `Radio_Bus`; bounded polling loops with `Loop_Variant`/`Loop_Invariant`; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`. The public `Is_Payload_Ready` wrapper is the documented exception described below. |
+| `SX1231_Driver` | On | 208 | 0 | `Global => null` on `Radio_Bus`; bounded polling loops with `Loop_Variant`/`Loop_Invariant`; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`; `Set_AES_Key` contract and AES key reload in `Initialize`. The public `Is_Payload_Ready` wrapper is the documented exception described below. |
 | `SX1231_Driver.Is_Payload_Ready` wrapper | Off | 0 | 0 | SPARK forbids `in out` parameters on functions, and the public API is kept stable. The wrapper only calls the proved `Poll_Payload_Ready` helper and never changes `R`. Its postcondition is preserved for documentation. |
-| `SX1231_Net` | On | 52 | 0 | Polled link engine: sender/receiver state machine, `Outstanding_Sends <= 1` ghost invariant, fault/`Reinitialize` contracts, loop invariants and variants. |
-| `SX1231_Net.Frame_Codec` | On | 59 | 0 | Exact wire encode/decode success characterizations; reserved Ctrl bits rejected. |
-| `SX1231_Net.Dedupe` | On | 19 | 0 | Peer table invariant; duplicate leaves table unchanged; new frame records `(Src, Seq)`. |
-| `SX1231_Net.SX1231_Link` | On | 17 | 0 | Adapter status mapping, bounded conversion loops, membership in `Link_Radio`. |
+| `SX1231_Net` | On | 83 | 0 | Polled link engine: sender/receiver state machine, `Outstanding_Sends <= 1` ghost invariant, fault/`Reinitialize` contracts, loop invariants and variants. |
+| `SX1231_Net.Frame_Codec` | On | 69 | 0 | Exact wire encode/decode success characterizations; reserved Ctrl bits rejected. |
+| `SX1231_Net.Dedupe` | On | 21 | 0 | Peer table invariant; duplicate leaves table unchanged; new frame records `(Src, Seq)`. |
+| `SX1231_Net.SX1231_Link` | On | 30 | 0 | Adapter status mapping, bounded conversion loops, membership in `Link_Radio`. |
 | `SX1231_Link` `Conv_Pkg` / `Glue` | Off | 0 | 0 | Documented TCB glue: address-to-pointer conversion and `SX1231_Driver` calls. |
 | Crate total: `sh1107` | On | 125 | 0 | |
 | Crate total: `gfx_1bit` | On | 51 | 0 | |
 | Crate total: `ds3231` | On | 126 | 0 | |
-| Crate total: `sx1231` | On | 292 | 0 | |
-| Crate total: `sx1231_net` | On | 210 | 0 | Full project summary including flow checks; the combined run with the 292-check `sx1231` dependency proves 502 checks. Per-package rows give SPARK prover checks (147 total). |
+| Crate total: `sx1231` | On | 299 | 0 | Sum of `SX1231_Codec` and `SX1231_Driver`. |
+| Crate total: `sx1231_net` | On | 203 | 0 | Sum of the four `sx1231_net` package rows. The canonical run on `sx1231_net.gpr` also proves the `sx1231` dependency (299 checks), 502 checks in total, 0 unproved. |
+
+Counting method: each row counts every passed check reported per unit (flow
+checks plus proof checks); the crate total is the sum of its package rows.
 
 ## Proof-supporting code changes
 

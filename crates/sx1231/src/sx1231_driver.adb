@@ -266,6 +266,8 @@ package body SX1231_Driver is
       Step_Write (Reg_Test_Dagc, 16#30#);
       Step_Write (Reg_Test_Lna, 16#2D#);
       Step_Write (Reg_Preamble_Msb, 16#00#);
+      --  The 8-byte preamble (0x0008) is a deliberate manual setting kept
+      --  from commit ca90d54; do not revert it.
       Step_Write (Reg_Preamble_Lsb, 16#08#);
       Step_Write (Reg_Sync_Config, 16#98#);
       Step_Write (Reg_Sync_Value_1, 16#2D#);
