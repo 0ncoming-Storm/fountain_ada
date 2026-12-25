@@ -1,10 +1,15 @@
 pragma SPARK_Mode (On);
 
+with SX1231_Net.Dedupe;
 with SX1231_Net.Frame_Codec;
 
 package body SX1231_Net is
 
    use type U64;
+   use type Dedupe.Dedupe_Result;
+   use type Frame_Codec.Frame_Kind;
+
+   Max_Drain_Per_Service : constant := 8;
 
    function Outstanding_Sends (L : Link) return Natural is
      (if L.State in Waiting_Ack | Retry_Gap then 1 else 0);
@@ -22,7 +27,8 @@ package body SX1231_Net is
         (if L.Faulted then
            not L.Attempt_Pending
            and then L.State in Idle | Delivered | Failed
-         else True));
+         else True)
+      and then Peer_Table_Invariant (L.Peers));
 
    procedure Configure (L : in out Link; Config : Net_Config) is
    begin
@@ -112,12 +118,10 @@ package body SX1231_Net is
       Frame  : out Frame_Buffer;
       Len    : out Natural;
       Enc_Ok : out Boolean)
-   with Pre => L.Tx_Len <= Max_Net_Payload,
-        Post =>
-          (if Enc_Ok then
-             Len = Header_Size + L.Tx_Len
-             and then Len <= Max_Frame_Size
-           else Len = 0),
+   with Post =>
+          Enc_Ok
+          and then Len = Header_Size + L.Tx_Len
+          and then Len <= Max_Frame_Size,
         Global => null
    is
    begin
@@ -131,16 +135,76 @@ package body SX1231_Net is
          Enc_Ok  => Enc_Ok);
    end Encode_Data;
 
+   procedure Encode_Ack
+     (Node_Addr : U8;
+      Seq       : U8;
+      Frame     : out Frame_Buffer;
+      Len       : out Natural)
+   with Post => Len = Header_Size,
+        Global => null
+   is
+      Empty  : constant Byte_Array (1 .. 0) := [others => 0];
+      Enc_Ok : Boolean := False;
+   begin
+      Frame_Codec.Encode_Frame
+        (Kind    => Frame_Codec.Ack_Frame,
+         Src     => Node_Addr,
+         Seq     => Seq,
+         Payload => Empty,
+         Frame   => Frame,
+         Len     => Len,
+         Enc_Ok  => Enc_Ok);
+      pragma Assert (Enc_Ok);
+   end Encode_Ack;
+
+   procedure Decode_Incoming
+     (Raw         : Frame_Buffer;
+      Raw_Len     : Natural;
+      Kind        : out Frame_Codec.Frame_Kind;
+      Src         : out U8;
+      Seq         : out U8;
+      Payload     : out Net_Buffer;
+      Payload_Len : out Net_Length;
+      Decode_Ok   : out Boolean)
+   with Pre => Raw_Len <= Max_Frame_Size,
+        Global => null
+   is
+   begin
+      Frame_Codec.Decode_Frame
+        (Raw         => Raw,
+         Raw_Len     => Raw_Len,
+         Kind        => Kind,
+         Src         => Src,
+         Seq         => Seq,
+         Payload     => Payload,
+         Payload_Len => Payload_Len,
+         Decode_Ok   => Decode_Ok);
+   end Decode_Incoming;
+
    procedure Service
      (L     : in out Link;
       Radio : in out Link_Radio'Class;
       Event : out Link_Event)
    is
-      Now       : U64;
-      Frame     : Frame_Buffer := [others => 0];
-      Frame_Len : Natural := 0;
-      Enc_Ok    : Boolean := False;
-      Tx_St     : Tx_Result := Tx_Error;
+      Now          : U64 := 0;
+      Frame        : Frame_Buffer := [others => 0];
+      Frame_Len    : Natural := 0;
+      Enc_Ok       : Boolean := False;
+      Tx_St        : Tx_Result := Tx_Error;
+      Dest         : U8 := 0;
+      Rx_Len       : Natural := 0;
+      Rx_St        : Rx_Result := Rx_Empty;
+      Kind         : Frame_Codec.Frame_Kind := Frame_Codec.Data_Frame;
+      Src          : U8 := 0;
+      Seq          : U8 := 0;
+      Payload      : Net_Buffer := [others => 0];
+      Payload_Len  : Net_Length := 0;
+      Decode_Ok    : Boolean := False;
+      Dedup_Res    : Dedupe.Dedupe_Result := Dedupe.New_Frame;
+      Received_New : Boolean := False;
+      Ack_Frame    : Frame_Buffer := [others => 0];
+      Ack_Len      : Natural := 0;
+      Ack_St       : Tx_Result := Tx_Error;
 
       procedure Finish_Send (Status : Delivery_Status)
       with Pre => Link_Invariant (L)
@@ -161,65 +225,124 @@ package body SX1231_Net is
       end Finish_Send;
    begin
       Event := Nothing;
+      Received_New := False;
+
       if not L.Faulted then
-         Now := Radio.Now_Ms;
-
-         if L.State = Retry_Gap
-           and then Now - L.Gap_Started >= U64 (L.Cfg.Retry_Gap_Ms)
-         then
-            L.State := Waiting_Ack;
-         end if;
-
-         if L.State = Waiting_Ack then
-            if L.Attempt_Pending then
-               Encode_Data (L, Frame, Frame_Len, Enc_Ok);
-               if Enc_Ok then
-                  Radio.Send_Frame
-                    (Dest  => L.Tx_Dest,
-                     Frame => Frame (1 .. Frame_Len),
-                     St    => Tx_St);
-               else
-                  Tx_St := Tx_Error;
-               end if;
-
-               case Tx_St is
-                  when Tx_Sent | Tx_Error =>
-                     L.Attempts := L.Attempts + 1;
-                     L.Attempt_Pending := False;
-                     L.Sent_At := Now;
-                  when Tx_Channel_Busy =>
-                     L.Attempts := L.Attempts + 1;
-                     L.Busy_Count := L.Busy_Count + 1;
-                     if L.Attempts >= L.Cfg.Max_Attempts then
-                        if L.Busy_Count = L.Attempts then
-                           L.Result := Channel_Busy;
+         --  Receiver path: drain frames and process them.
+         for Drain in 1 .. Max_Drain_Per_Service loop
+            pragma Loop_Invariant (Link_Invariant (L));
+            pragma Loop_Variant
+              (Decreases => Max_Drain_Per_Service - Drain + 1);
+            exit when L.Faulted or else Received_New;
+            Radio.Recv_Frame (Dest, Frame, Rx_Len, Rx_St);
+            if Rx_St = Rx_Fault then
+               Enter_Fault (L);
+               exit;
+            elsif Rx_St = Rx_Empty then
+               exit;
+            elsif Rx_Len <= Max_Frame_Size then
+               Decode_Incoming
+                 (Frame, Rx_Len, Kind, Src, Seq, Payload, Payload_Len,
+                  Decode_Ok);
+               if Decode_Ok then
+                  if Kind = Frame_Codec.Data_Frame then
+                     if Dest = L.Cfg.Node_Addr
+                       or else Dest = L.Cfg.Broadcast_Addr
+                     then
+                        Dedupe.Check_And_Update
+                          (L.Peers, Src, Seq, Dedup_Res);
+                        if Dedup_Res = Dedupe.New_Frame then
+                           L.Rx_Valid := True;
+                           L.Rx_Src := Src;
+                           L.Rx_Len := Payload_Len;
+                           L.Rx_Payload := Payload;
+                           L.Data_Pending := True;
+                           Received_New := True;
                         else
-                           L.Result := No_Ack;
+                           L.Dup_Pending := True;
                         end if;
-                        L.State := Failed;
+                        if Dest /= L.Cfg.Broadcast_Addr then
+                           Encode_Ack
+                             (L.Cfg.Node_Addr, Seq, Ack_Frame, Ack_Len);
+                           Radio.Send_Frame
+                             (Src, Ack_Frame (1 .. Ack_Len), Ack_St);
+                           if Ack_St = Tx_Fault then
+                              Enter_Fault (L);
+                              exit;
+                           end if;
+                        end if;
+                     end if;
+                  elsif Kind = Frame_Codec.Ack_Frame then
+                     if Dest = L.Cfg.Node_Addr
+                       and then L.State in Waiting_Ack | Retry_Gap
+                       and then L.Attempts >= 1
+                       and then Src = L.Tx_Dest
+                       and then Seq = L.Tx_Seq
+                     then
+                        L.State := Delivered;
+                        L.Result := Delivered;
                         L.Attempt_Pending := False;
                         L.Complete_Pending := True;
-                     else
-                        L.State := Retry_Gap;
-                        L.Gap_Started := Now;
                      end if;
-                  when Tx_Fault =>
-                     Enter_Fault (L);
-               end case;
-            elsif Now - L.Sent_At >= U64 (L.Cfg.Ack_Window_Ms) then
-               if L.Attempts >= L.Cfg.Max_Attempts then
-                  Finish_Send
-                    ((if L.Busy_Count = L.Attempts
-                      then Channel_Busy else No_Ack));
-               else
-                  L.State := Retry_Gap;
-                  L.Gap_Started := Now;
-                  L.Attempt_Pending := True;
+                  end if;
+               end if;
+            end if;
+         end loop;
+
+         --  Sender path: timers and retransmission.
+         if not L.Faulted then
+            Now := Radio.Now_Ms;
+
+            if L.State = Retry_Gap
+              and then Now - L.Gap_Started >= U64 (L.Cfg.Retry_Gap_Ms)
+            then
+               L.State := Waiting_Ack;
+            end if;
+
+            if L.State = Waiting_Ack then
+               if L.Attempt_Pending then
+                  Encode_Data (L, Frame, Frame_Len, Enc_Ok);
+                  Radio.Send_Frame
+                    (L.Tx_Dest, Frame (1 .. Frame_Len), Tx_St);
+
+                  case Tx_St is
+                     when Tx_Sent | Tx_Error =>
+                        L.Attempts := L.Attempts + 1;
+                        L.Attempt_Pending := False;
+                        L.Sent_At := Now;
+                     when Tx_Channel_Busy =>
+                        L.Attempts := L.Attempts + 1;
+                        L.Busy_Count := L.Busy_Count + 1;
+                        if L.Attempts >= L.Cfg.Max_Attempts then
+                           if L.Busy_Count = L.Attempts then
+                              L.Result := Channel_Busy;
+                           else
+                              L.Result := No_Ack;
+                           end if;
+                           L.State := Failed;
+                           L.Attempt_Pending := False;
+                           L.Complete_Pending := True;
+                        else
+                           L.State := Retry_Gap;
+                           L.Gap_Started := Now;
+                        end if;
+                     when Tx_Fault =>
+                        Enter_Fault (L);
+                  end case;
+               elsif Now - L.Sent_At >= U64 (L.Cfg.Ack_Window_Ms) then
+                  if L.Attempts >= L.Cfg.Max_Attempts then
+                     Finish_Send
+                       ((if L.Busy_Count = L.Attempts
+                         then Channel_Busy else No_Ack));
+                  else
+                     L.State := Retry_Gap;
+                     L.Gap_Started := Now;
+                     L.Attempt_Pending := True;
+                  end if;
                end if;
             end if;
          end if;
       end if;
-
 
       pragma Assert (L.Attempts <= L.Cfg.Max_Attempts);
       pragma Assert (L.Busy_Count <= L.Attempts);
@@ -233,6 +356,7 @@ package body SX1231_Net is
            not L.Attempt_Pending
            and then L.State in Idle | Delivered | Failed
          else True);
+      pragma Assert (Peer_Table_Invariant (L.Peers));
 
       if L.Data_Pending then
          L.Data_Pending := False;
