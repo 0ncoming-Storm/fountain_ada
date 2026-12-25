@@ -9,6 +9,7 @@ procedure SX1231_Selftest is
 
    package Fake_Bus_Pkg is
       type Reg_Array is array (Natural range 0 .. 255) of U8;
+      type Mode_Hist_Array is array (1 .. 16) of U8;
 
       type Fake_Bus is new Radio_Bus with record
          Regs               : Reg_Array := [others => 0];
@@ -20,6 +21,12 @@ procedure SX1231_Selftest is
          DIO0               : Boolean := False;
          Auto_Packet_Sent   : Boolean := True;
          Fail_SPI           : Boolean := False;
+         --  First Fail_Writes_After register writes succeed; every
+         --  write after that fails with Err_IO.
+         Fail_Writes_After  : Natural := Natural'Last;
+         Write_Count        : Natural := 0;
+         Mode_History       : Mode_Hist_Array := [others => 0];
+         Mode_History_Len   : Natural := 0;
          Last_Reset         : Boolean := False;
          Reset_Count        : Natural := 0;
          Saw_Tx             : Boolean := False;
@@ -77,6 +84,11 @@ procedure SX1231_Selftest is
          end if;
 
          if Is_Write then
+            Bus.Write_Count := Bus.Write_Count + 1;
+            if Bus.Write_Count > Bus.Fail_Writes_After then
+               Status := Bus_Status'(Err_IO);
+               return;
+            end if;
             if Addr = Natural (Reg_Fifo) then
                Bus.Fifo_Written_Count := Tx_Data'Length - 1;
                for K in 1 .. Bus.Fifo_Written_Count loop
@@ -100,6 +112,11 @@ procedure SX1231_Selftest is
                   declare
                      Val : constant U8 := Tx_Data (First + 1);
                   begin
+                     if Bus.Mode_History_Len < Bus.Mode_History'Last then
+                        Bus.Mode_History_Len :=
+                          Bus.Mode_History_Len + 1;
+                        Bus.Mode_History (Bus.Mode_History_Len) := Val;
+                     end if;
                      if Val = 16#0C# then
                         Bus.Saw_Tx := True;
                         Bus.At_Tx_Ocp :=
@@ -434,6 +451,7 @@ procedure SX1231_Selftest is
          Bus2.Regs (Natural (Reg_Version)) := 16#11#;
          Initialize (R2, Bus2, Cfg, St2);
          Check (St2 = Err_Bad_Chip_ID, "bad chip ID");
+         Check (Current_Mode (R2) = Unknown, "bad chip ID mode unknown");
       end;
 
       declare
@@ -456,6 +474,7 @@ procedure SX1231_Selftest is
          Bus4.Fail_SPI := True;
          Initialize (R4, Bus4, Cfg, St4);
          Check (St4 = Err_SPI_Fault, "init SPI fault");
+         Check (Current_Mode (R4) = Unknown, "init SPI fault mode unknown");
       end;
       Put_Line ("PASS init");
    end Test_Init;
@@ -529,6 +548,11 @@ procedure SX1231_Selftest is
       Bus.Saw_Tx := False;
       Bus.Returned_RX := False;
 
+      --  Timeout with successful cleanup leaves the radio in RX.
+      Transmit (R, Bus, 16#05#, Payload, St);
+      Check (St = Status_Code'(Err_Tx_Timeout), "tx timeout status");
+      Check (Current_Mode (R) = RX, "tx timeout mode RX");
+
       Transmit (R, Bus, 16#05#, Payload, St);
       Check (St = Err_Tx_Timeout, "tx timeout status");
       Check (Bus.Saw_Tx, "timeout entered TX mode");
@@ -549,6 +573,40 @@ procedure SX1231_Selftest is
       Check (Current_Mode (R) = RX, "timeout mode RX");
       Put_Line ("PASS transmit timeout");
    end Test_Transmit_Timeout;
+
+   procedure Test_Transmit_Timeout_Cleanup_Fault is
+      Bus     : Fake_Bus;
+      R       : Radio;
+      Cfg     : Radio_Config := (others => <>);
+      St      : Status_Code := Status_Code'(Ok);
+      Payload : constant Byte_Array (1 .. 2) :=
+        [16#44#, 16#55#];
+   begin
+      Prepare_Init (Bus);
+      Cfg.Power_dBm := 20;
+      Cfg.LBT_Threshold_dBm := -85;
+      Cfg.LBT_Timeout_Ms := 10;
+      Initialize (R, Bus, Cfg, St);
+      Check (St = Status_Code'(Ok), "cleanup fault init status");
+
+      Bus.Auto_Packet_Sent := False;
+      Bus.DIO0 := False;
+      Bus.Regs (Natural (Reg_Irq_Flags_2)) := 0;
+      Bus.Saw_Tx := False;
+      Bus.Returned_RX := False;
+      --  The TX attempt does seven writes (standby, OCP, Test_Pa1,
+      --  Test_Pa2, FIFO burst, DIO map, TX mode). Fail every cleanup
+      --  write after those.
+      Bus.Write_Count := 0;
+      Bus.Fail_Writes_After := 7;
+
+      Transmit (R, Bus, 16#05#, Payload, St);
+      Check (St = Status_Code'(Err_Tx_Timeout),
+             "cleanup fault preserves root cause");
+      Check (Current_Mode (R) = Unknown,
+             "cleanup fault leaves mode unknown");
+      Put_Line ("PASS transmit timeout cleanup fault");
+   end Test_Transmit_Timeout_Cleanup_Fault;
 
    procedure Test_Transmit_Rejects is
       Bus     : Fake_Bus;
@@ -620,13 +678,44 @@ procedure SX1231_Selftest is
              "rx left in RX");
       Check (Current_Mode (R) = RX, "rx mode RX");
 
-      --  FIFO length byte 0 is corrupt and must be rejected.
+      --  FIFO length byte 0 is corrupt and must be rejected. Recovery
+      --  must pass through Standby (0x04) before returning to RX (0x10).
       Bus.DIO0 := True;
       Bus.Fifo_Pos := 1;
       Bus.Fifo (1) := 0;
+      Bus.Mode_History_Len := 0;
       Receive (R, Bus, Dest, Payload, Payload_L, St);
       Check (St = Err_Bad_Frame, "rx zero length rejected");
       Check (Dest = 0 and Payload_L = 0, "rx bad frame cleared");
+      Check ((for all I in Payload'Range => Payload (I) = 0),
+             "rx bad frame payload cleared");
+      Check (Current_Mode (R) = RX, "rx bad frame recovers to RX");
+      Check (Bus.Mode_History_Len = 2
+             and then Bus.Mode_History (1) = 16#04#
+             and then Bus.Mode_History (2) = 16#10#,
+             "rx bad frame recovery goes Standby then RX");
+
+      --  Successful decode but the final return-to-RX write fails.
+      Bus.DIO0 := True;
+      Bus.Fifo := [others => 0];
+      Bus.Fifo (1) := 4;
+      Bus.Fifo (2) := 16#02#;
+      Bus.Fifo (3) := 16#AA#;
+      Bus.Fifo (4) := 16#BB#;
+      Bus.Fifo (5) := 16#CC#;
+      Bus.Fifo_Pos := 1;
+      Bus.Write_Count := 0;
+      Bus.Fail_Writes_After := 0;
+      Dest := 77;
+      Payload_L := 5;
+      Payload := [others => 16#33#];
+      Receive (R, Bus, Dest, Payload, Payload_L, St);
+      Check (St = Status_Code'(Err_SPI_Fault), "rx restore fault status");
+      Check (Current_Mode (R) = Unknown, "rx restore fault mode unknown");
+      Check (Dest = 0 and Payload_L = 0, "rx restore fault cleared");
+      Check ((for all I in Payload'Range => Payload (I) = 0),
+             "rx restore fault payload cleared");
+      Bus.Fail_Writes_After := Natural'Last;
       Put_Line ("PASS receive");
    end Test_Receive;
 
@@ -637,6 +726,7 @@ begin
    Test_Init;
    Test_Transmit_20dBm;
    Test_Transmit_Timeout;
+   Test_Transmit_Timeout_Cleanup_Fault;
    Test_Transmit_Rejects;
    Test_Receive;
    Put_Line ("SELFTEST OK");

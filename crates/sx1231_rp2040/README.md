@@ -42,6 +42,14 @@ edge), 4 MHz.
 
 No SPI or GPIO work is done inside interrupt handlers.
 
+## SPARK status
+
+This adapter stays at `SPARK_Mode (Off)`: it accesses RP2040 HAL peripherals
+and volatile SPI1 MMIO registers, which are outside SPARK's model. Every loop
+is bounded: the FIFO polling loops use `Poll_Limit = 50_000`, and the SPI and
+control loops iterate over fixed array ranges or the configured iteration
+bound.
+
 ## License
 
 MIT. See `LICENSE`.

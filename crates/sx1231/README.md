@@ -8,10 +8,15 @@ The crate has two layers:
 - **`SX1231_Codec`** (`SPARK_Mode => On`): register map, 24-bit frequency
   math, PA truth tables, RSSI conversion, and variable-length FIFO frame
   encode/decode. All checks are proved with GNATprove.
-- **`SX1231_Driver`** (`SPARK_Mode => Off`): reset, chip ID check, 915 MHz
+- **`SX1231_Driver`** (`SPARK_Mode => On`): reset, chip ID check, 915 MHz
   GFSK setup, listen-before-talk, transmit with automatic +20 dBm PA boost and
   unconditional cleanup, and FIFO-drain receive over the abstract `Radio_Bus`
-  interface.
+  interface. Polling loops have proved iteration backstops
+  (`Mode_Ready_Poll_Limit = 500`, `Tx_Done_Poll_Limit = 1_000`, and an LBT
+  cap of `LBT_Timeout_Ms * 10 + 1`) in addition to the wall-clock deadline.
+  The public `Is_Payload_Ready` function keeps its in-out signature and is a
+  thin `SPARK_Mode (Off)` wrapper around the proved `Poll_Payload_Ready`
+  helper, because SPARK forbids in-out function parameters.
 
 The crate has zero BSP, RTOS, or HAL dependencies.
 
@@ -119,6 +124,15 @@ gnatmake -P tests/sx1231_selftest.gpr
 ```
 
 An RP2040 HAL SPI adapter is available in the companion crate `sx1231_rp2040`.
+
+## Proof status
+
+| Package | SPARK mode | Total checks | Unproved | Notes |
+| --- | --- | --- | --- | --- |
+| `SX1231_Codec` | On | 91 | 0 | Exact frame encode/decode success characterizations. |
+| `SX1231_Driver` | On | 200 | 0 | `Global => null` bus contracts; bounded polling loops with variants; root-cause status and `Unknown` mode postconditions. |
+| `Is_Payload_Ready` wrapper | Off | 0 | 0 | Documented exception: SPARK forbids in-out function parameters; wrapper only calls proved `Poll_Payload_Ready` and never changes `R`. |
+| Crate total | On | 291 | 0 | GNATprove level 2 (project default), 30 s timeout. |
 
 ## License
 

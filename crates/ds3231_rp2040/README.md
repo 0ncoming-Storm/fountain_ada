@@ -35,6 +35,13 @@ The codec and driver stay in the hardware-agnostic `ds3231` crate.
 - `Mem_Write` / `Mem_Read`: transfer a register burst with a 50 ms timeout
   so a disconnected FeatherWing never blocks the caller.
 
+## SPARK status
+
+This adapter stays at `SPARK_Mode (Off)`: it accesses the RP2040 HAL I2C and
+GPIO peripherals, which are outside SPARK's model. It has no unbounded loops;
+every loop iterates over `Data'Range`, and each HAL transfer is bounded by a
+50 ms timeout.
+
 ## License
 
 MIT. See `LICENSE`.

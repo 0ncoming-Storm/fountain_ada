@@ -179,6 +179,11 @@ package SX1231_Codec is
    with Pre => Payload'Last < Natural'Last
      or else Payload'First >= 1,
         Post =>
+     (Ok = (Payload'Length <=
+              (if AES_Enabled
+               then Max_AES_Payload
+               else Max_Plain_Payload)))
+     and then
      (if Ok then
         Payload'Length <=
           (if AES_Enabled then Max_AES_Payload else Max_Plain_Payload)
@@ -208,6 +213,11 @@ package SX1231_Codec is
    with Pre => Raw_Data'Last < Natural'Last
      or else Raw_Data'First >= 1,
         Post =>
+     (Ok = (Raw_Len >= 1
+            and then Natural (Raw_Len) <= Raw_Data'Length
+            and then Natural (Raw_Len) - 1 <=
+              (if AES_Enabled then Max_AES_Payload else Max_Plain_Payload)))
+     and then
      (if Ok then
         Raw_Len >= 1
         and then Natural (Raw_Len) <= Raw_Data'Length

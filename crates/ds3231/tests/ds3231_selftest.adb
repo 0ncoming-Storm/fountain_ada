@@ -493,6 +493,20 @@ procedure DS3231_Selftest is
       Set_Time (Bus, Target, Status);
       Check (Status = Err_IO, "write IO failure status");
 
+      --  Read failures must leave Stopped and OSF_Tripped false.
+      Bus.Fail_Write := False;
+      Bus.Fail_Read := True;
+      Stopped := True;
+      Check_Oscillator_Stopped (Bus, Stopped, Status);
+      Check (Status = Err_IO, "OSF read IO failure status");
+      Check (not Stopped, "OSF read IO failure not stopped");
+
+      Stopped := True;
+      Init (Bus, Stopped, Status);
+      Check (Status = Err_IO, "init read IO failure status");
+      Check (not Stopped, "init read IO failure not tripped");
+      Bus.Fail_Read := False;
+
       Put_Line ("PASS driver");
    end Test_Driver;
 

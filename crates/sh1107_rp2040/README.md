@@ -90,6 +90,12 @@ The adapter is a library crate used as a dependency of an ARM firmware
 project. Cross-compilation and linking are handled by the application project
 (for example `hello_usb`).
 
+## SPARK status
+
+This adapter stays at `SPARK_Mode (Off)`: it accesses RP2040 HAL I2C and GPIO
+peripherals, which are outside SPARK's model. Its only loop iterates over
+`Data'Range`, and the HAL transfer is bounded by a 50 ms timeout.
+
 ## License
 
 MIT. See `LICENSE`.

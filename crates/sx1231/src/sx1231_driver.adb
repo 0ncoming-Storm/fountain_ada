@@ -1,11 +1,18 @@
-pragma SPARK_Mode (Off);
+pragma SPARK_Mode (On);
 
 with Interfaces;
 
 package body SX1231_Driver is
 
-   use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_64;
+
+   --  Provable iteration backstops for the wall-clock polling loops.
+   --  Each poll delays 100 us, so 500 polls cover the 50 ms mode-ready
+   --  budget and 1_000 polls cover the 100 ms TX completion budget. The
+   --  Now_Ms deadline remains the real-world guard; the cap can only
+   --  fire earlier if the clock is broken.
+   Mode_Ready_Poll_Limit : constant := 500;
+   Tx_Done_Poll_Limit    : constant := 1_000;
 
    procedure Write_Reg
      (Bus : in out Radio_Bus'Class;
@@ -42,6 +49,7 @@ package body SX1231_Driver is
       Reg  : U8;
       Data : out Byte_Array;
       St   : out Bus_Status)
+   with Pre => Data'First >= 1 and then Data'Last < Natural'Last
    is
       Tx : Byte_Array (1 .. 1 + Data'Length) := [others => 0];
       Rx : Byte_Array (1 .. 1 + Data'Length) := [others => 0];
@@ -51,6 +59,9 @@ package body SX1231_Driver is
       Bus.SPI_Transfer (Tx, Rx, St);
       if St = Bus_Status'(Ok) then
          for I in Data'Range loop
+            pragma Loop_Invariant
+              (for all K in Data'First .. I - 1 =>
+                 Data (K) = Rx (2 + (K - Data'First)));
             Data (I) := Rx (2 + (I - Data'First));
          end loop;
       end if;
@@ -61,16 +72,42 @@ package body SX1231_Driver is
       Reg  : U8;
       Data : Byte_Array;
       St   : out Bus_Status)
+   with Pre => Data'First >= 1 and then Data'Last < Natural'Last
    is
-      Tx : Byte_Array (1 .. 1 + Data'Length);
+      Tx : Byte_Array (1 .. 1 + Data'Length) := [others => 0];
       Rx : Byte_Array (1 .. 1 + Data'Length) := [others => 0];
    begin
       Tx (1) := Reg or 16#80#;
       for I in Data'Range loop
+         pragma Loop_Invariant
+           (for all K in Data'First .. I - 1 =>
+              Tx (2 + (K - Data'First)) = Data (K));
          Tx (2 + (I - Data'First)) := Data (I);
       end loop;
       Bus.SPI_Transfer (Tx, Rx, St);
    end Burst_Write;
+
+   --  Proved helper that polls DIO0 and the PayloadReady IRQ bit. It only
+   --  uses Bus, so the Radio state is never modified.
+   procedure Poll_Payload_Ready
+     (Bus   : in out Radio_Bus'Class;
+      Ready : out Boolean)
+   with Global => null
+   is
+      V  : U8 := 0;
+      St : Bus_Status := Bus_Status'(Ok);
+   begin
+      if Bus.Read_DIO0 then
+         Ready := True;
+         return;
+      end if;
+      Read_Reg (Bus, Reg_Irq_Flags_2, V, St);
+      if St /= Bus_Status'(Ok) then
+         Ready := False;
+         return;
+      end if;
+      Ready := (V and 16#04#) /= 0;
+   end Poll_Payload_Ready;
 
    --  Rewrite Op_Mode to continuous RX and track the result. On a bus
    --  failure the true chip mode cannot be known, so R.Mode becomes
@@ -79,6 +116,12 @@ package body SX1231_Driver is
      (Bus     : in out Radio_Bus'Class;
       R       : in out Radio;
       Success : out Boolean)
+   with Global => null,
+        Post =>
+          (if Success then
+              Current_Mode (R) = RX
+           else
+              Current_Mode (R) = Unknown)
    is
       St : Bus_Status;
    begin
@@ -101,6 +144,12 @@ package body SX1231_Driver is
      (Bus     : in out Radio_Bus'Class;
       R       : in out Radio;
       Success : out Boolean)
+   with Global => null,
+        Post =>
+          (if Success then
+              Current_Mode (R) = RX
+           else
+              Current_Mode (R) = Unknown)
    is
       St : Bus_Status;
    begin
@@ -123,6 +172,7 @@ package body SX1231_Driver is
       Frf      : Frf_Bytes;
       V        : U8;
       Deadline : U64;
+      Attempt  : Natural := 0;
       Fault    : Boolean := False;
 
       procedure Step_Write (Reg : U8; Val : U8) is
@@ -137,19 +187,18 @@ package body SX1231_Driver is
          end if;
       end Step_Write;
 
-      function Step_Read (Reg : U8) return U8 is
+      procedure Step_Read (Reg : U8; Val : out U8) is
          St : Bus_Status;
-         V  : U8 := 0;
       begin
+         Val := 0;
          if Fault then
-            return 0;
+            return;
          end if;
-         Read_Reg (Bus, Reg, V, St);
+         Read_Reg (Bus, Reg, Val, St);
          if St /= Bus_Status'(Ok) then
             Fault := True;
-            return 0;
+            Val := 0;
          end if;
-         return V;
       end Step_Read;
    begin
       Status := Status_Code'(Ok);
@@ -166,7 +215,7 @@ package body SX1231_Driver is
       Bus.Set_Reset (False);
       Bus.Delay_Us (6_000);
 
-      V := Step_Read (Reg_Version);
+      Step_Read (Reg_Version, V);
       if Fault then
          Status := Err_SPI_Fault;
          return;
@@ -182,18 +231,25 @@ package body SX1231_Driver is
          return;
       end if;
       Deadline := Bus.Now_Ms + 50;
+      Attempt := 0;
       loop
-         V := Step_Read (Reg_Irq_Flags_1);
+         pragma Loop_Invariant (Attempt <= Mode_Ready_Poll_Limit);
+         pragma Loop_Variant
+           (Decreases => Mode_Ready_Poll_Limit - Attempt);
+         Step_Read (Reg_Irq_Flags_1, V);
          if Fault then
             Status := Err_SPI_Fault;
             return;
          end if;
          exit when (V and 16#80#) /= 0;
-         if Bus.Now_Ms >= Deadline then
+         if Bus.Now_Ms >= Deadline
+           or else Attempt >= Mode_Ready_Poll_Limit
+         then
             Status := Err_Mode_Timeout;
             return;
          end if;
          Bus.Delay_Us (100);
+         Attempt := Attempt + 1;
       end loop;
 
       Step_Write (Reg_Data_Modul, 16#02#);
@@ -240,19 +296,13 @@ package body SX1231_Driver is
    function Is_Payload_Ready
      (R   : in out Radio;
       Bus : in out Radio_Bus'Class) return Boolean
+   with SPARK_Mode => Off
    is
       pragma Unreferenced (R);
-      V  : U8 := 0;
-      St : Bus_Status := Bus_Status'(Ok);
+      Ready : Boolean := False;
    begin
-      if Bus.Read_DIO0 then
-         return True;
-      end if;
-      Read_Reg (Bus, Reg_Irq_Flags_2, V, St);
-      if St /= Bus_Status'(Ok) then
-         return False;
-      end if;
-      return (V and 16#04#) /= 0;
+      Poll_Payload_Ready (Bus, Ready);
+      return Ready;
    end Is_Payload_Ready;
 
    procedure Receive
@@ -269,13 +319,15 @@ package body SX1231_Driver is
       St         : Bus_Status := Bus_Status'(Ok);
       Decode_Ok  : Boolean := False;
       Restore_Ok : Boolean := False;
+      Ready      : Boolean := False;
    begin
       Dest_Addr := 0;
       Payload := [others => 0];
       Payload_Len := 0;
       Status := Status_Code'(Ok);
 
-      if not Is_Payload_Ready (R, Bus) then
+      Poll_Payload_Ready (Bus, Ready);
+      if not Ready then
          Status := Err_Bad_Frame;
          return;
       end if;
@@ -340,6 +392,9 @@ package body SX1231_Driver is
       --  restore is the only error, so it is reported directly.
       Restore_To_RX (Bus, R, Restore_Ok);
       if not Restore_Ok then
+         Dest_Addr := 0;
+         Payload := [others => 0];
+         Payload_Len := 0;
          Status := Err_SPI_Fault;
       end if;
    end Receive;
@@ -360,8 +415,23 @@ package body SX1231_Driver is
       Raw            : U8;
       RSSI           : Integer;
       St             : Bus_Status;
+      LBT_Attempt    : Natural := 0;
+      --  LBT polls are capped at LBT_Timeout_Ms * 10 + 1 (each iteration
+      --  delays 100 us). Clamp at Natural'Last so the arithmetic cannot
+      --  overflow for an extreme configured timeout.
+      LBT_Limit      : constant Natural :=
+        (if R.Config.LBT_Timeout_Ms > (Natural'Last - 1) / 10
+         then Natural'Last
+         else R.Config.LBT_Timeout_Ms * 10 + 1);
 
-      procedure Attempt_Tx is
+      procedure Attempt_Tx
+      with Pre => Len in 1 .. 64,
+           Post =>
+             Attempt_Status in Status_Code'(Ok) |
+                                  Status_Code'(Err_SPI_Fault) |
+                                  Status_Code'(Err_Tx_Timeout)
+      is
+         Tx_Attempt : Natural := 0;
       begin
          Write_Reg (Bus, Reg_Op_Mode, 16#04#, St);
          if St /= Bus_Status'(Ok) then
@@ -403,7 +473,11 @@ package body SX1231_Driver is
          end if;
          R.Mode := TX;
          Deadline := Bus.Now_Ms + 100;
+         Tx_Attempt := 0;
          loop
+            pragma Loop_Invariant (Tx_Attempt <= Tx_Done_Poll_Limit);
+            pragma Loop_Variant
+              (Decreases => Tx_Done_Poll_Limit - Tx_Attempt);
             if Bus.Read_DIO0 then
                Attempt_Status := Status_Code'(Ok);
                return;
@@ -417,11 +491,14 @@ package body SX1231_Driver is
                Attempt_Status := Status_Code'(Ok);
                return;
             end if;
-            if Bus.Now_Ms >= Deadline then
+            if Bus.Now_Ms >= Deadline
+              or else Tx_Attempt >= Tx_Done_Poll_Limit
+            then
                Attempt_Status := Err_Tx_Timeout;
                return;
             end if;
             Bus.Delay_Us (100);
+            Tx_Attempt := Tx_Attempt + 1;
          end loop;
       end Attempt_Tx;
    begin
@@ -437,10 +514,14 @@ package body SX1231_Driver is
          Status := Err_Payload_Too_Big;
          return;
       end if;
+      pragma Assert (Len in 1 .. 64);
 
       --  Listen-before-talk RSSI check while still in RX.
       Deadline := Bus.Now_Ms + U64 (R.Config.LBT_Timeout_Ms);
+      LBT_Attempt := 0;
       loop
+         pragma Loop_Invariant (LBT_Attempt <= LBT_Limit);
+         pragma Loop_Variant (Decreases => LBT_Limit - LBT_Attempt);
          Read_Reg (Bus, Reg_Rssi_Value, Raw, St);
          if St /= Bus_Status'(Ok) then
             Status := Err_SPI_Fault;
@@ -449,11 +530,14 @@ package body SX1231_Driver is
          RSSI := Raw_To_RSSI_dBm (Raw);
          R.Last_RSSI := RSSI;
          exit when RSSI <= R.Config.LBT_Threshold_dBm;
-         if Bus.Now_Ms >= Deadline then
+         if Bus.Now_Ms >= Deadline
+           or else LBT_Attempt >= LBT_Limit
+         then
             Status := Err_Channel_Busy;
             return;
          end if;
          Bus.Delay_Us (100);
+         LBT_Attempt := LBT_Attempt + 1;
       end loop;
 
       Attempt_Tx;

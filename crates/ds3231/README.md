@@ -9,9 +9,10 @@ The crate has two layers:
   conversions, seven-byte time frame encoding and validation, 12-hour to
   24-hour conversion, and oscillator-stop flag helpers. All checks are
   proved with GNATprove.
-- **`DS3231_Driver`** (`SPARK_Mode => Off`): `Read_Time`, `Set_Time`,
+- **`DS3231_Driver`** (`SPARK_Mode => On`): `Read_Time`, `Set_Time`,
   `Check_Oscillator_Stopped`, and `Init` over the abstract `I2C_Bus`
-  interface.
+  interface, with `Global => null` bus contracts and proved error-path
+  postconditions.
 
 The crate has zero BSP, RTOS, or HAL dependencies.
 
@@ -97,6 +98,14 @@ gnatmake -P tests/ds3231_selftest.gpr
 
 An RP2040 HAL implementation is available in the companion crate
 `ds3231_rp2040`.
+
+## Proof status
+
+| Package | SPARK mode | Total checks | Unproved | Notes |
+| --- | --- | --- | --- | --- |
+| `DS3231_Codec` | On | 106 | 0 | Exact register encoding and exact `Valid` decode characterization. |
+| `DS3231_Driver` | On | 16 | 0 | Error-path postconditions: default time, stopped/OSF flags, status domain. |
+| Crate total | On | 122 | 0 | GNATprove level 2 (project default), 30 s timeout. |
 
 ## License
 

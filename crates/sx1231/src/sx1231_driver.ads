@@ -1,4 +1,7 @@
-pragma SPARK_Mode (Off);
+pragma SPARK_Mode (On);
+--  'Old on an accessor function call appears inside conditional
+--  postconditions; this legality pragma does not affect the proof.
+pragma Unevaluated_Use_Of_Old (Allow);
 
 with SX1231_Codec; use SX1231_Codec;
 
@@ -6,6 +9,8 @@ with SX1231_Codec; use SX1231_Codec;
 --  access goes through the abstract Radio_Bus interface so the driver
 --  has no HAL coupling.
 package SX1231_Driver is
+
+   use type U8;
 
    type Bus_Status is (Ok, Err_IO);
 
@@ -20,19 +25,24 @@ package SX1231_Driver is
       Rx_Data : out Byte_Array;
       Status  : out Bus_Status) is abstract
    with Pre'Class => Tx_Data'Length >= 1
-     and then Tx_Data'Length = Rx_Data'Length;
+     and then Tx_Data'Length = Rx_Data'Length,
+        Global => null;
 
    procedure Set_Reset
      (Bus    : in out Radio_Bus;
-      Active : Boolean) is abstract;
+      Active : Boolean) is abstract
+   with Global => null;
 
-   function Read_DIO0 (Bus : Radio_Bus) return Boolean is abstract;
+   function Read_DIO0 (Bus : Radio_Bus) return Boolean is abstract
+   with Global => null;
 
    procedure Delay_Us
      (Bus : in out Radio_Bus;
-      Us  : Positive) is abstract;
+      Us  : Positive) is abstract
+   with Global => null;
 
-   function Now_Ms (Bus : Radio_Bus) return U64 is abstract;
+   function Now_Ms (Bus : Radio_Bus) return U64 is abstract
+   with Global => null;
 
    type Status_Code is
      (Ok,
@@ -68,7 +78,14 @@ package SX1231_Driver is
      (R      : in out Radio;
       Bus    : in out Radio_Bus'Class;
       Config : Radio_Config;
-      Status : out Status_Code);
+      Status : out Status_Code)
+   with Global => null,
+        Post =>
+          (if Status = Status_Code'(Ok) then
+              Current_Mode (R) = RX
+              and then Last_RSSI_dBm (R) = -127
+           else
+              Current_Mode (R) = Unknown);
 
    --  Listen-before-talk check, FIFO burst write, TX, then unconditional
    --  PA and DIO cleanup back to RX. Status reports the root cause of a
@@ -82,11 +99,48 @@ package SX1231_Driver is
       Bus       : in out Radio_Bus'Class;
       Dest_Addr : U8;
       Payload   : Byte_Array;
-      Status    : out Status_Code);
+      Status    : out Status_Code)
+   with Global => null,
+        Pre'Class => Payload'Last < Natural'Last
+          or else Payload'First >= 1,
+        Post =>
+          Status in Status_Code'(Ok) |
+                      Status_Code'(Err_Tx_Timeout) |
+                      Status_Code'(Err_Channel_Busy) |
+                      Status_Code'(Err_Payload_Too_Big) |
+                      Status_Code'(Err_SPI_Fault)
+          and then
+            (if Status = Status_Code'(Ok) then
+                Current_Mode (R) = RX)
+          and then
+            (if Status = Status_Code'(Err_Payload_Too_Big) then
+                Current_Mode (R) = Current_Mode (R)'Old
+                and then
+                  Last_RSSI_dBm (R) = Last_RSSI_dBm (R)'Old)
+          and then
+            (if Status = Status_Code'(Err_Channel_Busy) then
+                Current_Mode (R) = Current_Mode (R)'Old)
+          and then
+            (if Status = Status_Code'(Err_Tx_Timeout) then
+                Current_Mode (R) in RX | Unknown)
+          and then
+            (if Current_Mode (R) = Unknown
+               and then Current_Mode (R)'Old /= Unknown
+             then
+                Status in Status_Code'(Err_Tx_Timeout) |
+                          Status_Code'(Err_SPI_Fault));
 
+   --  The public API keeps its in-out function signature. SPARK forbids
+   --  in-out function parameters, so this thin wrapper is SPARK_Mode Off;
+   --  the proved helper Poll_Payload_Ready does the actual bus access.
+   --  The wrapper never touches R, so mode and RSSI are unchanged.
    function Is_Payload_Ready
      (R   : in out Radio;
-      Bus : in out Radio_Bus'Class) return Boolean;
+      Bus : in out Radio_Bus'Class) return Boolean
+   with SPARK_Mode => Off,
+        Post =>
+          Current_Mode (R) = Current_Mode (R)'Old
+          and then Last_RSSI_dBm (R) = Last_RSSI_dBm (R)'Old;
 
    --  Drain one packet from the FIFO while leaving the radio in RX.
    --  Status reports the first (root-cause) error and is never masked by
@@ -102,14 +156,36 @@ package SX1231_Driver is
       Dest_Addr   : out U8;
       Payload     : out FIFO_Buffer;
       Payload_Len : out Payload_Length;
-      Status      : out Status_Code);
+      Status      : out Status_Code)
+   with Global => null,
+        Pre'Class => Current_Mode (R) /= TX,
+        Post =>
+          Status in Status_Code'(Ok) |
+                      Status_Code'(Err_Bad_Frame) |
+                      Status_Code'(Err_SPI_Fault)
+          and then
+            (if Status = Status_Code'(Ok) then
+                Current_Mode (R) = RX
+                and then Payload_Len <= Max_Plain_Payload)
+          and then
+            (if Status /= Status_Code'(Ok) then
+                Dest_Addr = 0
+                and then Payload_Len = 0
+                and then
+                  (for all I in FIFO_Buffer'Range =>
+                     Payload (I) = 0))
+          and then
+            (Current_Mode (R) = Current_Mode (R)'Old
+             or else Current_Mode (R) in RX | Unknown);
 
-   function Last_RSSI_dBm (R : Radio) return Integer;
+   function Last_RSSI_dBm (R : Radio) return Integer
+   with Global => null;
 
    --  Last known operating mode of the radio. Returns Unknown after a
    --  bus failure that leaves the true mode unknowable; Initialize must
    --  then be called again before further use.
-   function Current_Mode (R : Radio) return Operating_Mode;
+   function Current_Mode (R : Radio) return Operating_Mode
+   with Global => null;
 
 private
 

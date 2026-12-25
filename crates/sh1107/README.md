@@ -165,6 +165,18 @@ package. The proof covers the codec postconditions, driver invariants, and the
 in-place mirror specification in `Set_Flip`. If `gnatprove` is not on `PATH`,
 install it with `alr install gnatprove` or add `$HOME/.alire/bin` to `PATH`.
 
+## Proof status
+
+| Package | SPARK mode | Total checks | Unproved | Notes |
+| --- | --- | --- | --- | --- |
+| `SH1107_Codec` | On | 24 | 0 | Geometry, command bytes, init sequence, bit reversal. |
+| `SH1107_Driver` | On | 101 | 0 | `Global => null` contracts on `I2C_Writer`; dirty-page and mirror invariants. |
+| Crate total | On | 125 | 0 | GNATprove level 2 (project default), 30 s timeout. |
+
+The optional stronger `Flush` postcondition for a partial mid-flush failure was
+not added; the current postcondition already covers failure visibility through
+the page dirty flags.
+
 ## License
 
 MIT. See `LICENSE`.

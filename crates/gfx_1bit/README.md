@@ -121,6 +121,13 @@ gnatprove -P proof.gpr -j1 --timeout=30
 If `gnatprove` is not on `PATH`, install it with `alr install gnatprove` or add
 `$HOME/.alire/bin` to `PATH`.
 
+## Proof status
+
+| Package | SPARK mode | Total checks | Unproved | Notes |
+| --- | --- | --- | --- | --- |
+| `Gfx_1bit` (128x64 instantiation) | On | 51 | 0 | Proof harness in `proofs/`; bounds and overflow safety. |
+| Crate total | On | 51 | 0 | GNATprove level 2 (command line), 30 s timeout. |
+
 ## License
 
 MIT. See `LICENSE`.

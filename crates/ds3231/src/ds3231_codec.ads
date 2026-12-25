@@ -107,8 +107,31 @@ package DS3231_Codec is
      (for all I in Time_Reg_Array'Range =>
         Valid_BCD (Encode_Time_Registers'Result (I)))
      and then
+       Encode_Time_Registers'Result (Natural (Reg_Seconds)) =
+         To_BCD (Target.Second)
+     and then
+       Encode_Time_Registers'Result (Natural (Reg_Minutes)) =
+         To_BCD (Target.Minute)
+     and then
+       Encode_Time_Registers'Result (Natural (Reg_Hours)) =
+         (To_BCD (Target.Hour) and Mask_Hours_24)
+     and then
        (Encode_Time_Registers'Result (Natural (Reg_Hours))
-        and Bit_12_24_Mode) = 0;
+        and Bit_12_24_Mode) = 0
+     and then
+       Encode_Time_Registers'Result (Natural (Reg_Day)) = 16#01#
+     and then
+       Encode_Time_Registers'Result (Natural (Reg_Date)) =
+         To_BCD (Target.Day)
+     and then
+       Encode_Time_Registers'Result (Natural (Reg_Month)) =
+         To_BCD (Target.Month)
+     and then
+       (Encode_Time_Registers'Result (Natural (Reg_Month))
+        and Bit_Century) = 0
+     and then
+       Encode_Time_Registers'Result (Natural (Reg_Year)) =
+         To_BCD (Target.Year mod 100);
 
    procedure Decode_Time_Registers
      (Regs  : Time_Reg_Array;
@@ -140,7 +163,48 @@ package DS3231_Codec is
         Now.Year = 2000 + From_BCD (Regs (Natural (Reg_Year))) and then
         Now.Day <= Days_In_Month (Now.Year, Now.Month)
       else
-        Now = Default_Time);
+        Now = Default_Time)
+     and then
+       (Valid =
+          (Valid_BCD (Regs (Natural (Reg_Seconds))
+                      and Mask_Seconds_Minutes)
+           and then
+           Valid_BCD (Regs (Natural (Reg_Minutes))
+                      and Mask_Seconds_Minutes)
+           and then
+           Valid_BCD (Regs (Natural (Reg_Hours))
+                      and Mask_Hours_24)
+           and then
+           (Regs (Natural (Reg_Hours)) and Bit_12_24_Mode) = 0
+           and then
+           Valid_BCD (Regs (Natural (Reg_Day)) and Mask_Day)
+           and then
+           Valid_BCD (Regs (Natural (Reg_Date)) and Mask_Date)
+           and then
+           Valid_BCD (Regs (Natural (Reg_Month)) and Mask_Month)
+           and then
+           Valid_BCD (Regs (Natural (Reg_Year)))
+           and then
+           From_BCD (Regs (Natural (Reg_Seconds))
+                     and Mask_Seconds_Minutes) <= 59
+           and then
+           From_BCD (Regs (Natural (Reg_Minutes))
+                     and Mask_Seconds_Minutes) <= 59
+           and then
+           From_BCD (Regs (Natural (Reg_Hours))
+                     and Mask_Hours_24) <= 23
+           and then
+           From_BCD (Regs (Natural (Reg_Date))
+                     and Mask_Date) >= 1
+           and then
+           From_BCD (Regs (Natural (Reg_Month))
+                     and Mask_Month) in 1 .. 12
+           and then
+           From_BCD (Regs (Natural (Reg_Date)) and Mask_Date) <=
+             Days_In_Month
+               (2000 + From_BCD (Regs (Natural (Reg_Year))),
+                From_BCD (Regs (Natural (Reg_Month))
+                          and Mask_Month))));
 
    function Has_Oscillator_Stopped (Status_Reg : U8) return Boolean
    with Post =>
