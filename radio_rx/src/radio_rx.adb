@@ -66,7 +66,9 @@ procedure Radio_Rx is
       AES_Enabled       => False,
       AES_Key           => [others => 0]);
    Net_Cfg : constant Net_Config :=
-     (Node_Addr => 16#01#, others => <>);
+     (Node_Addr => 16#01#,
+      Session_Id => RP2040_SX1231_Bus.Boot_Session_Id,
+      others => <>);
 
    Radio_Ok       : Boolean := False;
    USB_Ready      : Boolean := False;

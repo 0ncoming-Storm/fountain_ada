@@ -17,14 +17,15 @@ rp2040_hal = "^3.0.0-alpha2"
 usb_embedded = "^1.0.1"
 app_ui = "~0.1.0"
 gfx_1bit = "~0.1.0"
-sh1107 = "~0.1.0"
+sh1107_driver = "~0.1.0"
 rp2040_i2c1_bus = "~0.1.0"
 rp2040_app_boot = "~0.1.0"
 
 [[pins]]
 rp2040_hal = { url='https://github.com/JeremyGrosser/rp2040_hal', branch='3.x' }
 app_ui = { path = "../app_ui" }
-gfx_1bit = { path = "../crates/gfx_1bit" }
-sh1107 = { path = "../crates/sh1107" }
-rp2040_i2c1_bus = { path = "../crates/rp2040_i2c1_bus" }
-rp2040_app_boot = { path = "../crates/rp2040_app_boot" }
+gfx_1bit = { path = "../../fountain_drivers/gfx_1bit" }
+sh1107_driver = { path = "../../fountain_drivers/sh1107_driver" }
+ds3231 = { path = "../../fountain_drivers/ds3231" }
+rp2040_i2c1_bus = { path = "../../fountain_drivers/rp2040_i2c1_bus" }
+rp2040_app_boot = { path = "../../fountain_drivers/rp2040_app_boot" }

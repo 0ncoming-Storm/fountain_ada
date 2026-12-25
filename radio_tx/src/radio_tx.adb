@@ -41,6 +41,7 @@ procedure Radio_Tx is
    Net_Cfg : constant Net_Config :=
      (Node_Addr      => 16#02#,
       Broadcast_Addr => 16#FF#,
+      Session_Id     => RP2040_SX1231_Bus.Boot_Session_Id,
       Ack_Window_Ms  => 30,
       Max_Attempts   => 3,
       Retry_Gap_Ms   => 5);

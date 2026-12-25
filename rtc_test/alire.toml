@@ -21,6 +21,7 @@ rp2040_app_boot = "~0.1.0"
 
 [[pins]]
 rp2040_hal = { url='https://github.com/JeremyGrosser/rp2040_hal', branch='3.x' }
-ds3231 = { path = "../crates/ds3231" }
-rp2040_i2c1_bus = { path = "../crates/rp2040_i2c1_bus" }
-rp2040_app_boot = { path = "../crates/rp2040_app_boot" }
+ds3231 = { path = "../../fountain_drivers/ds3231" }
+sh1107_driver = { path = "../../fountain_drivers/sh1107_driver" }
+rp2040_i2c1_bus = { path = "../../fountain_drivers/rp2040_i2c1_bus" }
+rp2040_app_boot = { path = "../../fountain_drivers/rp2040_app_boot" }

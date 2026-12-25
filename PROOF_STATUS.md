@@ -4,6 +4,18 @@ GNATprove level 2 (`--level=2 --checks-as-errors=on --report=all -j0`) was run
 on all core crates. The proof configuration in each crate project uses a
 30 s timeout.
 
+Drivers now live in their standalone repositories at
+`~/Projects/fountain_drivers/*` (`sh1107_driver`, `ds3231`, `gfx_1bit`,
+`sx1231`, `sx1231_net`, `sx1231_rp2040`, `rp2040_i2c1_bus`,
+`rp2040_app_boot`). `crates/` has been removed from this monorepo and the apps
+path-pin the sibling driver repos. Counts below are from the standalone repos:
+`sx1231` 300 checks (was 299), `sx1231_net` 254 checks in the canonical run
+with its `sx1231` dependency (was 243; 554 total with `sx1231`'s 300, was 542),
+0 unproved. `sx1231_net` host-build status: standalone host `alr build` now
+**passes** (the earlier `E0003` early-call-region failure in `SX1231_Link` is
+fixed by keeping both `Ada.Unchecked_Conversion` instantiations in the
+`SPARK_Mode (Off)` `Conv_Pkg` spec); its self-test passes all 22 scenarios.
+
 | Package | SPARK mode | Total checks | Unproved | Notes |
 | --- | --- | --- | --- | --- |
 | `SH1107_Codec` | On | 24 | 0 | Pure codec: geometry, commands, init sequence, bit reversal. |
@@ -12,18 +24,18 @@ on all core crates. The proof configuration in each crate project uses a
 | `DS3231_Codec` | On | 110 | 0 | Postconditions now give exact register encoding and exact `Valid` decode characterization (BCD, 12-hour rejection, weekday 1 .. 7, calendar `Days_In_Month`). |
 | `DS3231_Driver` | On | 16 | 0 | `Global => null` on `I2C_Bus`; proved error-path postconditions for `Read_Time`, `Set_Time`, `Check_Oscillator_Stopped`, and `Init`. |
 | `SX1231_Codec` | On | 91 | 0 | Postconditions give exact `Ok` characterization for `Encode_FIFO_Frame` and `Decode_FIFO_Frame`. |
-| `SX1231_Driver` | On | 208 | 0 | `Global => null` on `Radio_Bus`; bounded polling loops with `Loop_Variant`/`Loop_Invariant`; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`; `Set_AES_Key` contract and AES key reload in `Initialize`. The public `Is_Payload_Ready` wrapper is the documented exception described below. |
+| `SX1231_Driver` | On | 209 | 0 | `Global => null` on `Radio_Bus`; bounded polling loops with `Loop_Variant`/`Loop_Invariant`; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`; FIFO-clear on TX; `Err_No_Packet` for no-packet receive; `Set_AES_Key` contract and AES key reload in `Initialize`. The public `Is_Payload_Ready` wrapper is the documented exception described below. |
 | `SX1231_Driver.Is_Payload_Ready` wrapper | Off | 0 | 0 | SPARK forbids `in out` parameters on functions, and the public API is kept stable. The wrapper only calls the proved `Poll_Payload_Ready` helper and never changes `R`. Its postcondition is preserved for documentation. |
-| `SX1231_Net` | On | 102 | 0 | Polled link engine: sender/receiver state machine, 4-slot receive ring invariant with per-slot RSSI, `Outstanding_Sends <= 1` ghost invariant, fault/`Reinitialize` contracts, loop invariants and variants. |
-| `SX1231_Net.Frame_Codec` | On | 70 | 0 | Exact wire encode/decode success characterizations; reserved Ctrl bits rejected and ACK frames with payload rejected. |
-| `SX1231_Net.Dedupe` | On | 40 | 0 | Peer table invariant; separate `Is_Duplicate` query and `Record_Peer` update; duplicate leaves table unchanged; new frame records `(Src, Seq)`. |
-| `SX1231_Net.SX1231_Link` | On | 31 | 0 | Adapter status mapping, bounded conversion loops, membership in `Link_Radio`, RSSI forwarding. |
+| `SX1231_Net` | On | 62 | 0 | Polled link engine: sender/receiver state machine, 4-byte header with Session byte, 4-slot receive ring invariant with per-slot RSSI, `Outstanding_Sends <= 1` ghost invariant, fault/`Reinitialize` contracts, loop invariants and variants. |
+| `SX1231_Net.Frame_Codec` | On | 64 | 0 | Exact wire encode/decode success characterizations with Session byte; reserved Ctrl bits rejected and ACK frames with payload rejected. |
+| `SX1231_Net.Dedupe` | On | 42 | 0 | Peer table invariant keyed by `(Src, Session)`; separate `Is_Duplicate` query and `Record_Peer` update; duplicate leaves table unchanged; new frame records `(Src, Session, Seq)`. |
+| `SX1231_Net.SX1231_Link` | On | 17 | 0 | Adapter status mapping including explicit `Err_No_Packet -> Rx_Empty`, bounded conversion loops, membership in `Link_Radio`, RSSI forwarding. |
 | `SX1231_Link` `Conv_Pkg` / `Glue` | Off | 0 | 0 | Documented TCB glue: address-to-pointer conversion and `SX1231_Driver` calls. |
-| Crate total: `sh1107` | On | 125 | 0 | |
+| Crate total: `sh1107_driver` | On | 125 | 0 | |
 | Crate total: `gfx_1bit` | On | 51 | 0 | |
 | Crate total: `ds3231` | On | 126 | 0 | |
-| Crate total: `sx1231` | On | 299 | 0 | Sum of `SX1231_Codec` and `SX1231_Driver`. |
-| Crate total: `sx1231_net` | On | 243 | 0 | Sum of the four `sx1231_net` package rows. The canonical run on `sx1231_net.gpr` also proves the `sx1231` dependency (299 checks), 542 checks in total, 0 unproved. |
+| Crate total: `sx1231` | On | 300 | 0 | Sum of `SX1231_Codec` (91) and `SX1231_Driver` (209). |
+| Crate total: `sx1231_net` | On | 185 | 0 | Sum of the four `sx1231_net` package rows (proved proof checks per unit). The canonical run on `sx1231_net.gpr` also proves the `sx1231` dependency (300 checks) and totals 554 checks (254 from `sx1231_net` including flow/dependency checks), 0 unproved; was 542 before the session byte. |
 
 Counting method: each row counts every passed check reported per unit (flow
 checks plus proof checks); the crate total is the sum of its package rows.
@@ -63,12 +75,14 @@ checks plus proof checks); the crate total is the sum of its package rows.
 - `SX1231_Net` adds a `Ghost` sender model `Outstanding_Sends` proved to stay
   at most 1, a `Link_Invariant` postcondition on every public operation, and
   `Pre'Class` on the `Link` operations. `SX1231_Net.SX1231_Link` exposes the
-  full `Adapter` record and moves the address conversion into the
-  `SPARK_Mode (Off)` nested package `Conv_Pkg` in the spec; this avoids GNAT's
-  `E0003` early-call-region error for a private extension of a limited
-  interface and for generic instantiations in primitive bodies. The driver
-  call glue `Glue` is declared `SPARK_Mode (On)` with `Global => null`
-  contracts and its body stays `SPARK_Mode (Off)` at the end of the body.
+  full `Adapter` record and keeps both address conversions (`To_Address` and
+  `Conv`) inside the `SPARK_Mode (Off)` `Conv_Pkg` package spec; this avoids
+  GNAT's `E0003` early-call-region error for a private extension of a limited
+  interface and for generic instantiations anywhere in the package body.
+  The driver call glue `Glue` is declared `SPARK_Mode (On)` with
+  `Global => null` contracts and its body stays `SPARK_Mode (Off)` at the end
+  of the body with no generic instantiations. The standalone host `alr build`
+  now passes.
 
 ## Intentionally SPARK_Mode (Off) code
 
@@ -98,10 +112,11 @@ computing base. The adapter's `SPARK_Mode (On)` subprograms are proved.
 
 ## Self-tests
 
-- `crates/ds3231` self-test: passes, including error-path checks for failed
-  `Check_Oscillator_Stopped` and `Init` reads, and rejection of weekday 0
-  and weekday 8.
-- `crates/sx1231` self-test: passes, including regression tests for:
+- `~/Projects/fountain_drivers/ds3231` self-test: passes, including error-path
+  checks for failed `Check_Oscillator_Stopped` and `Init` reads, and rejection
+  of weekday 0 and weekday 8.
+- `~/Projects/fountain_drivers/sx1231` self-test: passes, including regression
+  tests for:
   1. TX timeout with failed cleanup writes (root cause preserved, mode
      `Unknown`);
   2. corrupt FIFO length recovery through Standby then RX (mode-write history
@@ -110,11 +125,16 @@ computing base. The adapter's `SPARK_Mode (On)` subprograms are proved.
      mode `Unknown`, outputs cleared);
   4. failed `Initialize` SPI fault leaving mode `Unknown`;
   5. dead SPI bus while checking Receive readiness returns `Err_SPI_Fault`,
-     leaves mode `RX`, and zeroes the outputs.
-- `crates/sx1231_net` self-test: passes all 21 scenarios (`frame codec`,
-  `dedupe`, `clean delivery`, `data drop retry`, `ack drop duplicate`,
+     leaves mode `RX`, and zeroes the outputs;
+  6. no packet ready returns `Err_No_Packet` and leaves mode `RX`;
+  7. TX attempt clears the FIFO before the burst write (8 attempt writes
+     before cleanup).
+- `~/Projects/fountain_drivers/sx1231_net` self-test: passes all 22 scenarios
+  (`frame codec` with Session byte, `dedupe` including same-src/different-
+  session Seq 0, `clean delivery`, `data drop retry`, `ack drop duplicate`,
   `all attempts dropped`, `channel busy`, `radio fault recover`, `broadcast
   data`, `sequence wraparound`, `dedupe window`, `peer eviction`, `late ack
   ignored`, `rx ring fifo`, `rx ring full`, `busy submit`, `too long`, `wrong
-  dest`, `wrong ack src and seq`, `mixed busy and sent`, `rssi association`)
-  and prints `SELFTEST OK`.
+  dest`, `wrong ack src and seq`, `mixed busy and sent`, `session reboot`
+  delivering Seq 0 after a re-Configure with a new session and then
+  deduping it, `rssi association`) and prints `SELFTEST OK`.
