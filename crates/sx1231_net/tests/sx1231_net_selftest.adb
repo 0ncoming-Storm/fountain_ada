@@ -2,6 +2,7 @@ with Ada.Text_IO; use Ada.Text_IO;
 with Interfaces;
 with SX1231_Codec; use SX1231_Codec;
 with SX1231_Net; use SX1231_Net;
+with SX1231_Net.Dedupe; use SX1231_Net.Dedupe;
 with SX1231_Net.Frame_Codec; use SX1231_Net.Frame_Codec;
 
 procedure SX1231_Net_Selftest is
@@ -183,7 +184,48 @@ procedure SX1231_Net_Selftest is
       Put_Line ("PASS frame codec");
    end Test_Frame_Codec;
 
+   procedure Test_Dedupe is
+      T   : Peer_Table;
+      Res : Dedupe_Result := Duplicate;
+
+      procedure Expect
+        (Src  : U8;
+         Seq  : U8;
+         Want : Dedupe_Result;
+         Msg  : String)
+      is
+      begin
+         Check_And_Update (T, Src, Seq, Res);
+         Check (Res = Want, Msg);
+         Check (Peer_Table_Invariant (T), Msg & " invariant");
+      end Expect;
+   begin
+      Expect (1, 20, New_Frame, "dedupe first frame");
+      Expect (1, 20, Duplicate, "dedupe same seq");
+      Expect (1, 10, Duplicate, "dedupe inside window");
+      Expect (1, 4, New_Frame, "dedupe outside window new");
+      Expect (1, 200, New_Frame, "dedupe forward new");
+
+      Expect (2, 250, New_Frame, "dedupe wrap first");
+      Expect (2, 5, New_Frame, "dedupe wrap forward");
+      Expect (2, 250, Duplicate, "dedupe wrap backward dup");
+      Expect (2, 240, New_Frame, "dedupe wrap outside window");
+      Expect (2, 230, Duplicate, "dedupe wrap inside window");
+
+      for Peer in 3 .. 8 loop
+         Expect (U8 (Peer), 1, New_Frame, "dedupe fill table");
+      end loop;
+      Expect (9, 1, New_Frame, "dedupe ninth peer");
+      Check (T.Entries (1).Used and then T.Entries (1).Src = 9,
+             "dedupe round robin evicts slot 1");
+      Check (T.Next_Evict = 2, "dedupe next evict advances");
+      Check (Peer_Table_Invariant (T), "dedupe full invariant");
+      Expect (2, 230, Duplicate, "dedupe surviving peer still tracked");
+      Put_Line ("PASS dedupe");
+   end Test_Dedupe;
+
 begin
    Test_Frame_Codec;
+   Test_Dedupe;
    Put_Line ("SELFTEST OK");
 end SX1231_Net_Selftest;
