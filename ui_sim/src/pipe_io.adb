@@ -1,5 +1,3 @@
-with Interfaces.C;
-
 package body Pipe_IO is
 
    function Read_Blocking return Integer is

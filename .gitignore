@@ -1,0 +1,38 @@
+# Alire build state, locks, and fetched crate caches (e.g., rp2040_hal)
+**/alire/
+!**/alire.toml
+
+# Alire generated project config files
+**/config/*_config.ads
+**/config/*_config.gpr
+**/config/*_config.h
+
+# GNAT / GPRbuild object, binder, library, and executable directories
+**/obj/
+**/lib/
+**/bin/
+
+# Standalone GNAT compilation and SPARK proof artifacts (if built outside obj/)
+*.o
+*.ali
+*.bexch
+*.lexch
+*.cswi
+*.d
+*.stdout
+*.stderr
+*.elf
+*.uf2
+*.hex
+*.map
+b__*
+gnatprove/
+*.spark
+*.gnat-json
+
+# Temporary tree dumps & editor/OS files
+tree.txt
+*~
+*.swp
+.DS_Store
+

@@ -1,0 +1,3 @@
+abstract project Rp2040_App_Boot is
+   Linker_Switches := ("-T" & Project'Project_Dir & "/app_memmap.ld");
+end Rp2040_App_Boot;

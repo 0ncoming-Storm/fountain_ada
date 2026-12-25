@@ -28,10 +28,7 @@ package body Ui_Sim_Selftest is
          H := Column_High (X);
          Check (Natural (L) = X mod 16, "column low");
          Check (Natural (H) = 16#10# + X / 16, "column high");
-         Check (Flip_X (Flip_X (X)) = X, "flip involution");
       end loop;
-      Check (Flip_X (0) = Width - 1, "flip left edge");
-      Check (Flip_X (Width - 1) = 0, "flip right edge");
       Put_Line ("PASS codec");
    end Test_Codec;
 
@@ -63,7 +60,7 @@ package body Ui_Sim_Selftest is
       Flush (D, P, St);
       Check (St = Ok, "full flush status");
       Check (Dirty_Count (D) = 0, "dirty cleared after flush");
-      Check (Log_Length (P) = Pages * (4 + 1 + Width),
+      Check (Log_Length (P) = Pages * (4 + 1 + Height),
              "full flush byte count");
       Check (Log_At (P, 0) = Control_Command, "cmd control");
       Check (Log_At (P, 1) = Page_Address (0), "page 0 command");
@@ -74,12 +71,13 @@ package body Ui_Sim_Selftest is
       Reset_Log (P);
       Set_Pixel (D, 5, 11, True);
       Check (Dirty_Count (D) = 1, "one dirty page");
-      Check (Dirty (D, 1), "page 1 dirty");
+      Check (Dirty (D, 0), "page 0 dirty");
       Flush (D, P, St);
       Check (St = Ok, "partial flush status");
-      Check (Log_Length (P) = 4 + 1 + Width, "partial flush bytes");
-      Check (Log_At (P, 1) = Page_Address (1), "page 1 command");
-      Check (Log_At (P, 10) = 16#08#, "pixel bit 3 at x=5");
+      Check (Log_Length (P) = 4 + 1 + Height, "partial flush bytes");
+      Check (Log_At (P, 1) = Page_Address (0), "page 0 command");
+      Check (Log_At (P, 5 + Column_Of (11)) = 16#20#,
+             "pixel bit 5 at x=5, y=11");
       Check (Displayed_Pixel (P, 5, 11), "panel pixel set");
       Check (Dirty_Count (D) = 0, "dirty cleared after partial");
 
@@ -100,23 +98,31 @@ package body Ui_Sim_Selftest is
       Init (D, P, St);
       Set_Pixel (D, 0, 0, True);
       Flush (D, P, St);
+      Check (Displayed_Pixel (P, 0, 0), "pixel before flip");
       Reset_Log (P);
       Set_Flip (D, P, True, St);
       Check (St = Ok, "flip on status");
-      Check (Log_Length (P) = 3, "flip on bytes");
-      Check (Log_At (P, 0) = Control_Command, "flip control");
-      Check (Log_At (P, 1) = Cmd_Segment_Remap, "flip A1");
-      Check (Log_At (P, 2) = Cmd_Com_Remap, "flip C8");
+      Check (Log_Length (P) = 0, "flip on sends no commands");
       Check (Flipped (D), "driver flip flag");
-      Check (Displayed_Pixel (P, 127, 63), "flipped pixel");
+      Check (Dirty_Count (D) = Pages, "flip marks all pages dirty");
+      Check (not Displayed_Pixel (P, 127, 0),
+             "panel unchanged before flush");
+      Flush (D, P, St);
+      Check (St = Ok, "flip on flush status");
+      Check (Log_Length (P) = Pages * (4 + 1 + Height),
+             "flip on flush bytes");
+      Check (Displayed_Pixel (P, 127, 0), "flipped pixel");
       Check (not Displayed_Pixel (P, 0, 0), "flipped original clear");
       Reset_Log (P);
       Set_Flip (D, P, False, St);
       Check (St = Ok, "flip off status");
-      Check (Log_Length (P) = 3, "flip off bytes");
-      Check (Log_At (P, 1) = Cmd_Segment_Normal, "flip A0");
-      Check (Log_At (P, 2) = Cmd_Com_Normal, "flip C0");
+      Check (Log_Length (P) = 0, "flip off sends no commands");
+      Check (not Flipped (D), "driver flip cleared");
+      Check (Dirty_Count (D) = Pages, "flip off marks all dirty");
+      Flush (D, P, St);
+      Check (St = Ok, "flip off flush status");
       Check (Displayed_Pixel (P, 0, 0), "unflipped pixel");
+      Check (not Displayed_Pixel (P, 127, 0), "unflipped clear");
       Put_Line ("PASS flip");
    end Test_Flip;
 
@@ -135,16 +141,16 @@ package body Ui_Sim_Selftest is
       Check (Log_Length (P) = 4, "blank bytes");
       Check (Log_At (P, 0) = Control_Command, "blank control");
       Check (Log_At (P, 1) = Cmd_Display_Off, "blank AE");
-      Check (Log_At (P, 2) = Cmd_Charge_Pump, "blank 8D");
-      Check (Log_At (P, 3) = Cmd_Pump_Off, "blank 10");
+      Check (Log_At (P, 2) = Cmd_Display_Off, "blank AE repeat");
+      Check (Log_At (P, 3) = Cmd_Display_Off, "blank AE repeat");
       Check (Blank (D), "driver blank flag");
       Check (not Displayed_Pixel (P, 10, 20), "blank hides pixel");
       Reset_Log (P);
       Set_Blank (D, P, False, St);
       Check (St = Ok, "wake status");
       Check (Log_Length (P) = 4, "wake bytes");
-      Check (Log_At (P, 1) = Cmd_Charge_Pump, "wake 8D");
-      Check (Log_At (P, 2) = Cmd_Pump_On, "wake 14");
+      Check (Log_At (P, 1) = Cmd_DCDC, "wake AD");
+      Check (Log_At (P, 2) = Cmd_DCDC_On, "wake 8A");
       Check (Log_At (P, 3) = Cmd_Display_On, "wake AF");
       Check (Displayed_Pixel (P, 10, 20), "wake keeps pixel");
       Put_Line ("PASS blank and wake");
@@ -158,22 +164,22 @@ package body Ui_Sim_Selftest is
       Init (D, P, St);
       Flush (D, P, St);
       Reset_Log (P);
-      Set_Pixel (D, 0, 0, True);
+      Set_Pixel (D, 0, 63, True);
       Set_Pixel (D, 127, 63, True);
       Check (Dirty_Count (D) = 2, "two dirty pages");
       Fail_After (P, 4 + 10);
       Flush (D, P, St);
       Check (St = Err_IO, "flush fails");
       Check (Dirty_Count (D) = 2, "dirty kept on failure");
-      Check (Displayed_Pixel (P, 0, 0), "partial write applied");
+      Check (Displayed_Pixel (P, 0, 63), "partial write applied");
       Check (not Displayed_Pixel (P, 127, 63), "later page not sent");
       Clear_Failure (P);
       Reset_Log (P);
       Flush (D, P, St);
       Check (St = Ok, "retry flush succeeds");
       Check (Dirty_Count (D) = 0, "dirty cleared after retry");
-      Check (Log_Length (P) = 2 * (4 + 1 + Width), "retry both pages");
-      Check (Displayed_Pixel (P, 0, 0), "pixel 0 restored");
+      Check (Log_Length (P) = 2 * (4 + 1 + Height), "retry both pages");
+      Check (Displayed_Pixel (P, 0, 63), "pixel 0,63 restored");
       Check (Displayed_Pixel (P, 127, 63), "pixel 127,63 restored");
       for Pg in Page_Index loop
          for X in Column_Index loop
@@ -186,7 +192,7 @@ package body Ui_Sim_Selftest is
 
    procedure Test_Gfx_Clip is
       Buf : array (0 .. 127, 0 .. 63) of Boolean :=
-        (others => (others => False));
+        [others => [others => False]];
       Lit : Natural := 0;
 
       procedure SetPx (X : Natural; Y : Natural; On : Boolean) is

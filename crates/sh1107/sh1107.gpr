@@ -1,0 +1,27 @@
+with "config/sh1107_config.gpr";
+project Sh1107 is
+
+   for Library_Name use "Sh1107";
+   for Library_Version use Project'Library_Name & ".so." & Sh1107_Config.Crate_Version;
+
+   for Source_Dirs use ("src/", "config/");
+   for Object_Dir use "obj/" & Sh1107_Config.Build_Profile
+     & "/" & Project'Target;
+   for Create_Missing_Dirs use "True";
+   for Library_Dir use "lib/" & Sh1107_Config.Build_Profile
+     & "/" & Project'Target;
+
+   type Library_Type_Type is ("relocatable", "static", "static-pic");
+   Library_Type : Library_Type_Type :=
+     external ("SH1107_LIBRARY_TYPE", external ("LIBRARY_TYPE", "static"));
+   for Library_Kind use Library_Type;
+
+   package Compiler is
+      for Default_Switches ("Ada") use Sh1107_Config.Ada_Compiler_Switches;
+   end Compiler;
+
+   package Prove is
+      for Proof_Switches ("Ada") use ("--level=2", "--timeout=30");
+   end Prove;
+
+end Sh1107;

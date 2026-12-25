@@ -1,0 +1,28 @@
+with "config/radio_test_config.gpr";
+with "runtime_build.gpr";
+with "rp2040_app_boot";
+
+project Radio_Test is
+   for Target use "arm-eabi";
+   for Runtime ("Ada") use Runtime_Build'Runtime ("Ada");
+
+   for Source_Dirs use ("src/", "config/");
+   for Object_Dir use "obj/" & Radio_Test_Config.Build_Profile;
+   for Create_Missing_Dirs use "True";
+   for Exec_Dir use "bin";
+   for Main use ("radio_test.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        Radio_Test_Config.Ada_Compiler_Switches & ("-gnat2022");
+   end Compiler;
+
+   package Linker is
+      for Default_Switches ("Ada") use Rp2040_App_Boot.Linker_Switches;
+   end Linker;
+
+   package Builder is
+      for Executable_Suffix use ".elf";
+   end Builder;
+
+end Radio_Test;

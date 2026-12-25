@@ -1,0 +1,14 @@
+name = "sh1107_rp2040"
+description = "RP2040 HAL I2C adapter for the SH1107 OLED display driver"
+version = "0.1.0"
+authors = ["Vitez Orban-Imreh"]
+maintainers = ["Vitez Orban-Imreh <ironwood421@gmail.com>"]
+maintainers-logins = ["0ncoming-Storm"]
+licenses = "MIT"
+website = "https://github.com/0ncoming-Storm/fountain_ada"
+tags = ["embedded", "oled", "sh1107", "rp2040", "i2c", "display"]
+project-files = ["sh1107_rp2040.gpr"]
+
+[[depends-on]]
+sh1107 = "~0.1.0"
+rp2040_hal = "^3.0.0-alpha2"

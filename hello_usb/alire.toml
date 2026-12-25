@@ -1,0 +1,30 @@
+name = "hello_usb"
+description = "Feather RP2040 OLED demo firmware"
+version = "0.1.0-dev"
+
+authors = ["Vitez Orban-Imreh"]
+maintainers = ["Vitez Orban-Imreh <ironwood421@gmail.com>"]
+maintainers-logins = ["ls"]
+licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
+website = ""
+tags = []
+
+executables = ["hello_usb"]
+
+[[depends-on]]
+light_tasking_rp2040 = "^16.1.0"
+rp2040_hal = "^3.0.0-alpha2"
+usb_embedded = "^1.0.1"
+app_ui = "~0.1.0"
+gfx_1bit = "~0.1.0"
+sh1107 = "~0.1.0"
+sh1107_rp2040 = "~0.1.0"
+rp2040_app_boot = "~0.1.0"
+
+[[pins]]
+rp2040_hal = { url='https://github.com/JeremyGrosser/rp2040_hal', branch='3.x' }
+app_ui = { path = "../app_ui" }
+gfx_1bit = { path = "../crates/gfx_1bit" }
+sh1107 = { path = "../crates/sh1107" }
+sh1107_rp2040 = { path = "../crates/sh1107_rp2040" }
+rp2040_app_boot = { path = "../crates/rp2040_app_boot" }

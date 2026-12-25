@@ -1,186 +1,124 @@
-# SH1107 OLED Driver Status
+# SH1107 OLED Driver
 
-This file describes the current OLED display stack and the work still needed
-once a real SH1107 128x64 display is available. All testing so far is on Linux
-with a virtual panel. No real hardware has been tested.
+Status of the SH1107 128x64 OLED FeatherWing display stack. The driver and
+firmware were verified on a physical Feather RP2040 + SH1107 FeatherWing at
+I2C speeds up to 1 MHz.
 
-## What Is Here
+## Geometry and hardware model
 
-### `sh1107` crate
+The FeatherWing panel is natively 64x128 portrait, rotated into 128x64
+landscape. The driver therefore stores data as **16 pages x 64 columns**:
 
-`SH1107_Codec` (`SPARK_Mode => On`):
-- Fixed geometry: 128x64 pixels, 8 pages, 128 columns.
-- I2C address constant `0x3C`.
-- Command constants and a 15-byte power-on init sequence.
-- Pure functions for page address, column low/high address, X flip, page
-  number, and bit number.
-- Postconditions give the exact result of every function.
-- Proved with GNATprove: 24 checks, all passed.
+- `Page  = X / 8`
+- `Column = 63 - Y`
+- `Bit   = X mod 8`
 
-`SH1107_Driver` (`SPARK_Mode => Off`):
-- Holds a 1024-byte shadow buffer (8 pages x 128 columns).
-- Tracks dirty pages so `Flush` sends only changed pages.
-- Uses an `I2C_Writer` interface. It does not depend on a specific HAL.
-- Public operations:
-  - `Init`: sends the init sequence, clears the shadow buffer, marks all
-    pages dirty.
-  - `Set_Pixel` / `Pixel_On`: set, clear, or read a pixel in the shadow
-    buffer. Out-of-range calls are ignored.
-  - `Clear`: clears the shadow buffer.
-  - `Flush`: writes dirty pages to the panel. A page stays dirty if its
-    write fails. `Flush` does nothing while the display is blank.
-  - `Set_Flip`: sends segment and COM remap commands for a 180 degree flip.
-    This changes the panel view only. Software coordinates do not change.
-  - `Set_Blank`: turns the display and charge pump off or back on. The shadow
-    buffer is kept, so wake restores the same image.
-  - Accessors: `Flipped`, `Blank`, `Initialized`, `Dirty_Count`, `Dirty`,
-    `Shadow_Byte`.
-- Written I2C packet format: one control byte (`0x00` for commands, `0x40`
-  for data), followed by command or pixel bytes.
+Command bytes include:
 
-### `gfx_1bit`
+- `Cmd_DCDC = 0xAD`, `Cmd_DCDC_On = 0x8A`
+- `Cmd_Display_Off = 0xAE`, `Cmd_Display_On = 0xAF`
+- Page address `0xB0 + Page`, column low/high nibbles
+- 23-byte power-on init sequence (`Init_Sequence`)
 
-- Generic 1-bit drawing library: clearing, pixels, lines, rectangles, 5x7
-  characters, and strings with clipping.
-- Includes a full printable ASCII font (`' '` to `'~'`).
-- Proved with GNATprove for the 128x64 instantiation: 51 checks, all passed.
-  The proof checks bounds and overflow behavior, not pixel artwork.
+`Flush` sends only dirty pages. Each page gets one 4-byte command packet
+(control byte plus page and column address) followed by a 65-byte data packet
+(control byte plus 64 column bytes).
 
-### `ui_sim` and viewing tools
+`Set_Flip` mirrors the 16x64 shadow buffer in software in place, reverses each
+byte's bits, and marks all 16 pages dirty. It sends no hardware remap commands.
+It is a horizontal mirror (`X -> 127 - X`, `Y` unchanged).
 
-- `Virtual_Panel` is a fake I2C sink and SH1107 model. It checks commands for
-  display on/off, charge pump, remap, and writes to panel RAM. It can inject
-  I2C failures after a set number of bytes.
-- `ui_sim` drives the real `Gfx_1bit` and `SH1107_Driver` code through the
-  virtual panel. It has `--selftest` and a stdin/stdout frame protocol.
-- `tools/viewer.py` is a GTK 4 window with square pixels and buttons A, B, C.
-- Current self test passes: codec, init bytes, full and partial flush, dirty
-  pages, flip, blank/wake, failure and retry, and graphics clipping.
-- The viewer has not been checked against real hardware. The assistant has
-  not visually reviewed it either.
+`Set_Blank` sends display-off commands when blanking, and the DC-DC/display-on
+sequence (`0xAD`, `0x8A`, `0xAF`) when waking. The shadow buffer is preserved,
+so waking restores the previous image.
 
-### What Is Not Here Yet
+## Three-layer architecture
 
-- No real HAL I2C adapter for the RP2040 or Feather board.
-- No button input driver, debounce, or idle timer.
-- No node application, menus, dashboard, or `node_hub` integration.
-- No contrast control API or runtime brightness setting.
-- No automatic retry, backoff, or bus recovery in the driver.
-- No proof of `SH1107_Driver`. Only the pure codec is proved.
-- No test of init timing, power-on delays, or real I2C clock speed.
+1. **`SH1107_Codec`** (`crates/sh1107`, `SPARK_Mode => On`)
+   - Geometry constants, command bytes, init sequence.
+   - Pure functions for page address, column low/high nibbles, page/column/bit
+     mapping.
+   - Exact postconditions proved by GNATprove.
 
-## What To Do With Real Hardware
+2. **`SH1107_Driver`** (`crates/sh1107`, `SPARK_Mode => On`)
+   - Holds the 1024-byte shadow buffer (`16 x 64`) and dirty flags.
+   - Talks to hardware through the limited `I2C_Writer` interface.
+   - Operations: `Init`, `Set_Pixel`, `Pixel_On`, `Clear`, `Flush`, `Set_Flip`,
+     `Set_Blank`.
+   - Accessors: `Flipped`, `Blank`, `Initialized`, `Dirty_Count`, `Dirty`,
+     `Shadow_Byte`.
+   - Ghost `Reverse_Bits` specification proves in-place bit reversal in
+     `Set_Flip`.
+   - 125 proof checks, all proved.
 
-### 1. Wire and identify the panel
+3. **I2C writer adapters**
+   - `RP2040_I2C_Writer` (`crates/sh1107_rp2040`): Feather RP2040 I2C1 adapter
+     (GPIO2 SDA, GPIO3 SCL, 7-bit address 0x3C). Supports runtime baud rates of
+     100 kHz, 400 kHz, and 1 MHz.
+   - `Virtual_Panel` (`ui_sim`): Linux fake I2C sink that models SH1107 RAM,
+     display/DC-DC state, command parsing, and byte-level failure injection.
 
-- [ ] Confirm the panel is an SH1107 128x64 module.
-- [ ] Connect 3.3 V, ground, SDA, and SCL. Check the I2C pull-up resistors.
-- [ ] Confirm the I2C address is `0x3C`. Check any address solder jumper.
-- [ ] Set the bus to 100 kHz standard mode for the first test.
-- [ ] Keep all I2C calls out of interrupt handlers.
+`app_ui` owns the shared showcase state, button handling, and five drawing
+screens for both `hello_usb` and `ui_sim`. It renders through `Gfx_1bit`
+(`crates/gfx_1bit`) over the `SH1107_Driver` display buffer. `gfx_1bit`
+provides the generic 1-bit drawing operations and font; its 128x64 proof
+covers bounds and overflow safety (51 checks, all proved).
 
-### 2. Add a real I2C adapter
+## Simulator (`ui_sim`)
 
-- [ ] Implement a package that provides `I2C_Writer.Write` using `HAL.I2C`.
-- [ ] Use a bounded timeout on every transfer. Return `Err_IO` on NACK,
-      timeout, or bus error. Never spin forever.
-- [ ] Add bus recovery if SDA is stuck low, such as nine clock pulses and a
-      stop condition, if the HAL supports it.
-- [ ] Make sure one transaction can send a command packet or a 129-byte data
-      packet.
-- [ ] Check the board pin map and that only one task uses this display.
+`ui_sim` runs the real `Gfx_1bit` and `SH1107_Driver` code against
+`Virtual_Panel`, then emits a 1024-byte frame (8 pages x 128 columns) to
+`tools/viewer.py`. The pipe protocol is unchanged.
 
-### 3. Bring up the display
-
-- [ ] Wait for the panel power supply to settle before `Init`, using the
-      panel datasheet value.
-- [ ] Call `Init` and check `Status = Ok`.
-- [ ] Call `Flush` and confirm the screen is on and showing the initial blank
-      frame.
-- [ ] If the screen stays dark, check the init sequence, charge pump, contrast
-      (`0x50`), multiplex value (`0x3F`), display offset (`0x00`), and the
-      delay after display-on. Adjust only if the panel datasheet requires it.
-- [ ] Confirm the panel accepts the current command stream: one control byte
-      `0x00`, then all init command bytes in one write. If not, send each
-      command separately in a test adapter.
-
-### 4. Check geometry and orientation
-
-- [ ] Draw single pixels at `(0,0)`, `(127,0)`, `(0,63)`, and `(127,63)` and
-      confirm they land at the correct corners.
-- [ ] Check for a column shift. Some SH1107 panels show the image 1 or 2
-      columns off. If so, change the column start address and verify the
-      codec postconditions and tests again.
-- [ ] Draw a rectangle and text to confirm the bit order: bit 0 is the top
-      row of each page.
-- [ ] Toggle `Set_Flip` and confirm the image turns 180 degrees and back.
-- [ ] Decide whether button A and C labels must swap when the screen is
-      flipped (SPEC says they should; the driver does not do this).
-
-### 5. Check flush, timing, and dirty pages
-
-- [ ] Draw a full pattern, call `Flush`, and confirm the panel matches the
-      shadow buffer byte for byte.
-- [ ] Change one pixel and confirm only its page is sent. Watch the bus or
-      use the driver log.
-- [ ] Measure full and single-page flush times. A full 8-page flush is about
-      96 ms of bus time at 100 kHz, plus I2C overhead. Measure on the board.
-- [ ] Confirm a flush failure returns `Err_IO`, leaves dirty pages set, and
-      does not freeze the UI task.
-- [ ] Add application-level retry with a delay and a limit. On repeated
-      failure, re-run `Init` and send all pages again. The driver has no
-      retry loop of its own.
-
-### 6. Check blank, wake, and power use
-
-- [ ] Turn blank on and confirm the display and charge pump turn off.
-- [ ] Measure current and listen for capacitor buzz in blank and active
-      states.
-- [ ] Turn blank off and confirm the previous frame returns without a full
-      redraw.
-- [ ] Add the idle timer in the UI task. The first button press must wake the
-      display without activating a menu action.
-- [ ] Check that a blanked display does not keep flushing on a timer.
-
-### 7. Connect the buttons
-
-- [ ] Read buttons A, B, C as active-low inputs with pull-ups.
-- [ ] Add debounce and emit one event per press.
-- [ ] Confirm the button actions used in the simulator: A = next pattern,
-      B = flip, C = blank/wake. Replace these with real UI actions later.
-- [ ] Connect the UI task on Core 1 under `node_hub` and keep the OLED on one
-      task only.
-
-### 8. Final bench checks
-
-- [ ] Run a long soak test with page updates and button presses.
-- [ ] Test with I2C disconnected and reconnected.
-- [ ] Test with the hardware watchdog enabled.
-- [ ] Test after a power cycle and after a reset, including when the panel
-      was in an unknown state.
-- [ ] Record the tested panel model, init settings, bus speed, contrast,
-      measured frame time, and current draw.
-- [ ] Update this file with hardware results and any changes to the init
-      sequence or column offsets.
-
-## Current Check Commands
-
-Simulator build and self test:
 ```sh
-cd ui_sim
-alr build
+cd crates/sh1107 && alr build
+cd ../gfx_1bit && alr build
+cd ../../app_ui && alr build
+cd ../ui_sim && alr build
 ./bin/ui_sim --selftest
+python3 tools/viewer.py
 ```
 
-Proofs:
+Self test covers codec math, init sequence, full and partial flush byte counts,
+dirty pages, software flip, blank/wake, I2C failure and retry, and graphics
+clipping. Expected result: `SELFTEST OK`.
+
+Viewer buttons: `A` next showcase screen, `B` software flip, `C` blank/wake,
+`Q`/`Esc` quit.
+
+## Firmware (`hello_usb`)
+
 ```sh
-export PATH="$HOME/.alire/bin:$PATH"
-cd sh1107 && gnatprove -P sh1107.gpr -j1
+cd crates/sh1107 && alr build
+cd ../gfx_1bit && alr build
+cd ../../app_ui && alr build
+cd ../hello_usb && alr build
+```
+
+Output: `hello_usb/bin/hello_usb.elf`. The firmware initializes the panel at
+1 MHz I2C, draws the shared `app_ui` showcase with a `1MHz` status tag,
+debounces the OLED Wing buttons, and retries initialization every second if
+startup fails.
+
+Button actions on hardware:
+
+- `A`: cycle through the five showcase screens
+- `B`: toggle software mirror flip
+- `C`: blank or wake the display
+
+## Proof commands
+
+```sh
+cd crates/sh1107 && gnatprove -P sh1107.gpr -j1
 cd ../gfx_1bit/proofs && gnatprove -P proof.gpr -j1 --timeout=30
 ```
 
-Known proof limits:
-- `sh1107` proof covers `SH1107_Codec` only, not the driver state machine.
-- `gfx_1bit` proof covers only the 128x64 instantiation.
-- The callback in the `gfx_1bit` proof is a stub with a precondition. Pixel
-  output and I2C traffic are checked by self tests only.
+`sh1107.gpr` sets proof level 2 and a 30-second timeout in its `Prove` package.
+Both proofs must finish with zero errors and zero unproved checks.
+
+## Remaining work
+
+- Optional contrast/brightness API.
+- Application-level retry/backoff and I2C bus recovery.
+- Idle timer and menu/dashboard UI on top of the shared screen layer.
+- `node_hub` integration for the scheduler task on Core 1.

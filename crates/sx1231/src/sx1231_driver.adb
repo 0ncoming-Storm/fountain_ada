@@ -1,0 +1,449 @@
+pragma SPARK_Mode (Off);
+
+with Interfaces;
+
+package body SX1231_Driver is
+
+   use type Interfaces.Unsigned_8;
+   use type Interfaces.Unsigned_64;
+
+   procedure Write_Reg
+     (Bus : in out Radio_Bus'Class;
+      Reg : U8;
+      Val : U8;
+      St  : out Bus_Status)
+   is
+      Tx : constant Byte_Array (1 .. 2) :=
+        [1 => Reg or 16#80#, 2 => Val];
+      Rx : Byte_Array (1 .. 2) := [others => 0];
+   begin
+      Bus.SPI_Transfer (Tx, Rx, St);
+   end Write_Reg;
+
+   procedure Read_Reg
+     (Bus : in out Radio_Bus'Class;
+      Reg : U8;
+      Val : out U8;
+      St  : out Bus_Status)
+   is
+      Tx : constant Byte_Array (1 .. 2) :=
+        [1 => Reg and 16#7F#, 2 => 0];
+      Rx : Byte_Array (1 .. 2) := [others => 0];
+   begin
+      Val := 0;
+      Bus.SPI_Transfer (Tx, Rx, St);
+      if St = Bus_Status'(Ok) then
+         Val := Rx (2);
+      end if;
+   end Read_Reg;
+
+   procedure Burst_Read
+     (Bus  : in out Radio_Bus'Class;
+      Reg  : U8;
+      Data : out Byte_Array;
+      St   : out Bus_Status)
+   is
+      Tx : Byte_Array (1 .. 1 + Data'Length) := [others => 0];
+      Rx : Byte_Array (1 .. 1 + Data'Length) := [others => 0];
+   begin
+      Data := [others => 0];
+      Tx (1) := Reg and 16#7F#;
+      Bus.SPI_Transfer (Tx, Rx, St);
+      if St = Bus_Status'(Ok) then
+         for I in Data'Range loop
+            Data (I) := Rx (2 + (I - Data'First));
+         end loop;
+      end if;
+   end Burst_Read;
+
+   procedure Burst_Write
+     (Bus  : in out Radio_Bus'Class;
+      Reg  : U8;
+      Data : Byte_Array;
+      St   : out Bus_Status)
+   is
+      Tx : Byte_Array (1 .. 1 + Data'Length);
+      Rx : Byte_Array (1 .. 1 + Data'Length) := [others => 0];
+   begin
+      Tx (1) := Reg or 16#80#;
+      for I in Data'Range loop
+         Tx (2 + (I - Data'First)) := Data (I);
+      end loop;
+      Bus.SPI_Transfer (Tx, Rx, St);
+   end Burst_Write;
+
+   procedure Initialize
+     (R      : in out Radio;
+      Bus    : in out Radio_Bus'Class;
+      Config : Radio_Config;
+      Status : out Status_Code)
+   is
+      Frf      : Frf_Bytes;
+      V        : U8;
+      Deadline : U64;
+      Fault    : Boolean := False;
+
+      procedure Step_Write (Reg : U8; Val : U8) is
+         St : Bus_Status;
+      begin
+         if Fault then
+            return;
+         end if;
+         Write_Reg (Bus, Reg, Val, St);
+         if St /= Bus_Status'(Ok) then
+            Fault := True;
+         end if;
+      end Step_Write;
+
+      function Step_Read (Reg : U8) return U8 is
+         St : Bus_Status;
+         V  : U8 := 0;
+      begin
+         if Fault then
+            return 0;
+         end if;
+         Read_Reg (Bus, Reg, V, St);
+         if St /= Bus_Status'(Ok) then
+            Fault := True;
+            return 0;
+         end if;
+         return V;
+      end Step_Read;
+   begin
+      Status := Status_Code'(Ok);
+      R.Config := Config;
+      R.PA := Compute_PA_Config (Config.Power_dBm, Config.Is_HCW);
+      R.Last_RSSI := -127;
+      R.Mode := Sleep;
+
+      Bus.Set_Reset (True);
+      Bus.Delay_Us (200);
+      Bus.Set_Reset (False);
+      Bus.Delay_Us (6_000);
+
+      V := Step_Read (Reg_Version);
+      if Fault then
+         Status := Err_SPI_Fault;
+         return;
+      end if;
+      if V /= Chip_Version then
+         Status := Err_Bad_Chip_ID;
+         return;
+      end if;
+
+      Step_Write (Reg_Op_Mode, 16#04#);
+      if Fault then
+         Status := Err_SPI_Fault;
+         return;
+      end if;
+      Deadline := Bus.Now_Ms + 50;
+      loop
+         V := Step_Read (Reg_Irq_Flags_1);
+         if Fault then
+            Status := Err_SPI_Fault;
+            return;
+         end if;
+         exit when (V and 16#80#) /= 0;
+         if Bus.Now_Ms >= Deadline then
+            Status := Err_Mode_Timeout;
+            return;
+         end if;
+         Bus.Delay_Us (100);
+      end loop;
+
+      Step_Write (Reg_Data_Modul, 16#02#);
+      Step_Write (Reg_Bitrate_Msb, 16#02#);
+      Step_Write (Reg_Bitrate_Lsb, 16#80#);
+      Step_Write (Reg_Fdev_Msb, 16#03#);
+      Step_Write (Reg_Fdev_Lsb, 16#33#);
+      Frf := Frequency_To_Frf (Config.Frequency_Hz);
+      Step_Write (Reg_Frf_Msb, Frf.Msb);
+      Step_Write (Reg_Frf_Mid, Frf.Mid);
+      Step_Write (Reg_Frf_Lsb, Frf.Lsb);
+      Step_Write (Reg_Rx_Bw, 16#42#);
+      Step_Write (Reg_Afc_Bw, 16#42#);
+      Step_Write (Reg_Test_Dagc, 16#30#);
+      Step_Write (Reg_Test_Lna, 16#2D#);
+      Step_Write (Reg_Preamble_Msb, 16#00#);
+      Step_Write (Reg_Preamble_Lsb, 16#04#);
+      Step_Write (Reg_Sync_Config, 16#98#);
+      Step_Write (Reg_Sync_Value_1, 16#2D#);
+      Step_Write (Reg_Sync_Value_2, 16#D4#);
+      Step_Write (Reg_Sync_Value_3, 16#46#);
+      Step_Write (Reg_Sync_Value_4, 16#4E#);
+      Step_Write (Reg_Packet_Config_1, 16#D4#);
+      Step_Write (Reg_Payload_Length, 64);
+      Step_Write (Reg_Node_Adrs, Config.Node_Addr);
+      Step_Write (Reg_Broadcast_Adrs, Config.Broadcast_Addr);
+      Step_Write (Reg_Fifo_Thresh, 16#8F#);
+      Step_Write
+        (Reg_Packet_Config_2,
+         (if Config.AES_Enabled then 16#03# else 16#02#));
+      Step_Write (Reg_Test_Pa1, 16#55#);
+      Step_Write (Reg_Test_Pa2, 16#70#);
+      Step_Write (Reg_Ocp, 16#1A#);
+      Step_Write (Reg_Pa_Level, R.PA.Pa_Level);
+      Step_Write (Reg_Dio_Mapping_1, 16#40#);
+      Step_Write (Reg_Op_Mode, 16#10#);
+      if Fault then
+         Status := Err_SPI_Fault;
+      else
+         R.Mode := RX;
+      end if;
+   end Initialize;
+
+   function Is_Payload_Ready
+     (R   : in out Radio;
+      Bus : in out Radio_Bus'Class) return Boolean
+   is
+      pragma Unreferenced (R);
+      V  : U8 := 0;
+      St : Bus_Status := Bus_Status'(Ok);
+   begin
+      if Bus.Read_DIO0 then
+         return True;
+      end if;
+      Read_Reg (Bus, Reg_Irq_Flags_2, V, St);
+      if St /= Bus_Status'(Ok) then
+         return False;
+      end if;
+      return (V and 16#04#) /= 0;
+   end Is_Payload_Ready;
+
+   procedure Receive
+     (R           : in out Radio;
+      Bus         : in out Radio_Bus'Class;
+      Dest_Addr   : out U8;
+      Payload     : out FIFO_Buffer;
+      Payload_Len : out Payload_Length;
+      Status      : out Status_Code)
+   is
+      Raw       : U8 := 0;
+      Raw_Data  : Byte_Array (1 .. 64) := [others => 0];
+      Raw_Len   : Natural;
+      St        : Bus_Status := Bus_Status'(Ok);
+      Decode_Ok : Boolean := False;
+   begin
+      Dest_Addr := 0;
+      Payload := [others => 0];
+      Payload_Len := 0;
+      Status := Status_Code'(Ok);
+
+      if not Is_Payload_Ready (R, Bus) then
+         Status := Err_Bad_Frame;
+         return;
+      end if;
+
+      Read_Reg (Bus, Reg_Rssi_Value, Raw, St);
+      if St /= Bus_Status'(Ok) then
+         Status := Err_SPI_Fault;
+         return;
+      end if;
+      R.Last_RSSI := Raw_To_RSSI_dBm (Raw);
+
+      Read_Reg (Bus, Reg_Fifo, Raw, St);
+      if St /= Bus_Status'(Ok) then
+         Status := Err_SPI_Fault;
+         return;
+      end if;
+      Raw_Len := Natural (Raw);
+      if Raw_Len = 0 or else Raw_Len > 64 then
+         Status := Err_Bad_Frame;
+         Write_Reg (Bus, Reg_Op_Mode, 16#10#, St);
+         if St /= Bus_Status'(Ok) then
+            Status := Err_SPI_Fault;
+         else
+            R.Mode := RX;
+         end if;
+         return;
+      end if;
+
+      Burst_Read (Bus, Reg_Fifo, Raw_Data (1 .. Raw_Len), St);
+      if St /= Bus_Status'(Ok) then
+         Write_Reg (Bus, Reg_Op_Mode, 16#10#, St);
+         Status := Err_SPI_Fault;
+         return;
+      end if;
+
+      Decode_FIFO_Frame
+        (Raw_Len     => Raw,
+         Raw_Data    => Raw_Data (1 .. Raw_Len),
+         AES_Enabled => R.Config.AES_Enabled,
+         Dest_Addr   => Dest_Addr,
+         Payload     => Payload,
+         Payload_Len => Payload_Len,
+         Ok          => Decode_Ok);
+      if not Decode_Ok then
+         Dest_Addr := 0;
+         Payload := [others => 0];
+         Payload_Len := 0;
+         Status := Err_Bad_Frame;
+      end if;
+
+      Write_Reg (Bus, Reg_Op_Mode, 16#10#, St);
+      if St /= Bus_Status'(Ok) then
+         Status := Err_SPI_Fault;
+      else
+         R.Mode := RX;
+      end if;
+   end Receive;
+
+   procedure Transmit
+     (R         : in out Radio;
+      Bus       : in out Radio_Bus'Class;
+      Dest_Addr : U8;
+      Payload   : Byte_Array;
+      Status    : out Status_Code)
+   is
+      Buf            : FIFO_Buffer;
+      Len            : Natural;
+      Enc_Ok         : Boolean;
+      Attempt_Status : Status_Code := Status_Code'(Ok);
+      Cleanup_Ok     : Boolean := False;
+      Deadline       : U64;
+      Raw            : U8;
+      RSSI           : Integer;
+      St             : Bus_Status;
+
+      procedure Attempt_Tx is
+      begin
+         Write_Reg (Bus, Reg_Op_Mode, 16#04#, St);
+         if St /= Bus_Status'(Ok) then
+            Attempt_Status := Err_SPI_Fault;
+            return;
+         end if;
+         R.Mode := Standby;
+         if R.PA.High_Power_20dBm then
+            Write_Reg (Bus, Reg_Ocp, R.PA.Ocp_Reg, St);
+            if St /= Bus_Status'(Ok) then
+               Attempt_Status := Err_SPI_Fault;
+               return;
+            end if;
+            Write_Reg (Bus, Reg_Test_Pa1, R.PA.Test_Pa1, St);
+            if St /= Bus_Status'(Ok) then
+               Attempt_Status := Err_SPI_Fault;
+               return;
+            end if;
+            Write_Reg (Bus, Reg_Test_Pa2, R.PA.Test_Pa2, St);
+            if St /= Bus_Status'(Ok) then
+               Attempt_Status := Err_SPI_Fault;
+               return;
+            end if;
+         end if;
+         Burst_Write (Bus, Reg_Fifo, Buf (1 .. Len), St);
+         if St /= Bus_Status'(Ok) then
+            Attempt_Status := Err_SPI_Fault;
+            return;
+         end if;
+         Write_Reg (Bus, Reg_Dio_Mapping_1, 16#00#, St);
+         if St /= Bus_Status'(Ok) then
+            Attempt_Status := Err_SPI_Fault;
+            return;
+         end if;
+         Write_Reg (Bus, Reg_Op_Mode, 16#0C#, St);
+         if St /= Bus_Status'(Ok) then
+            Attempt_Status := Err_SPI_Fault;
+            return;
+         end if;
+         R.Mode := TX;
+         Deadline := Bus.Now_Ms + 100;
+         loop
+            if Bus.Read_DIO0 then
+               Attempt_Status := Status_Code'(Ok);
+               return;
+            end if;
+            Read_Reg (Bus, Reg_Irq_Flags_2, Raw, St);
+            if St /= Bus_Status'(Ok) then
+               Attempt_Status := Err_SPI_Fault;
+               return;
+            end if;
+            if (Raw and 16#08#) /= 0 then
+               Attempt_Status := Status_Code'(Ok);
+               return;
+            end if;
+            if Bus.Now_Ms >= Deadline then
+               Attempt_Status := Err_Tx_Timeout;
+               return;
+            end if;
+            Bus.Delay_Us (100);
+         end loop;
+      end Attempt_Tx;
+   begin
+      Status := Status_Code'(Ok);
+      Encode_FIFO_Frame
+        (Dest_Addr   => Dest_Addr,
+         Payload     => Payload,
+         AES_Enabled => R.Config.AES_Enabled,
+         Buf         => Buf,
+         Len         => Len,
+         Ok          => Enc_Ok);
+      if not Enc_Ok then
+         Status := Err_Payload_Too_Big;
+         return;
+      end if;
+
+      --  Listen-before-talk RSSI check while still in RX.
+      Deadline := Bus.Now_Ms + U64 (R.Config.LBT_Timeout_Ms);
+      loop
+         Read_Reg (Bus, Reg_Rssi_Value, Raw, St);
+         if St /= Bus_Status'(Ok) then
+            Status := Err_SPI_Fault;
+            return;
+         end if;
+         RSSI := Raw_To_RSSI_dBm (Raw);
+         R.Last_RSSI := RSSI;
+         exit when RSSI <= R.Config.LBT_Threshold_dBm;
+         if Bus.Now_Ms >= Deadline then
+            Status := Err_Channel_Busy;
+            return;
+         end if;
+         Bus.Delay_Us (100);
+      end loop;
+
+      Attempt_Tx;
+
+      --  Unconditional cleanup: revert high-power PA registers, remap
+      --  DIO0 to PayloadReady, and return the radio to RX.
+      declare
+         Failed : Boolean := False;
+      begin
+         Write_Reg (Bus, Reg_Test_Pa1, 16#55#, St);
+         if St /= Bus_Status'(Ok) then
+            Failed := True;
+         end if;
+         Write_Reg (Bus, Reg_Test_Pa2, 16#70#, St);
+         if St /= Bus_Status'(Ok) then
+            Failed := True;
+         end if;
+         Write_Reg (Bus, Reg_Ocp, 16#1A#, St);
+         if St /= Bus_Status'(Ok) then
+            Failed := True;
+         end if;
+         Write_Reg (Bus, Reg_Dio_Mapping_1, 16#40#, St);
+         if St /= Bus_Status'(Ok) then
+            Failed := True;
+         end if;
+         Write_Reg (Bus, Reg_Op_Mode, 16#10#, St);
+         if St /= Bus_Status'(Ok) then
+            Failed := True;
+         end if;
+         Cleanup_Ok := not Failed;
+         if Cleanup_Ok then
+            R.Mode := RX;
+         end if;
+      end;
+
+      if not Cleanup_Ok then
+         Status := Err_SPI_Fault;
+      else
+         Status := Attempt_Status;
+      end if;
+   end Transmit;
+
+   function Last_RSSI_dBm (R : Radio) return Integer is
+     (R.Last_RSSI);
+
+   function Current_Mode (R : Radio) return Operating_Mode is
+     (R.Mode);
+
+end SX1231_Driver;

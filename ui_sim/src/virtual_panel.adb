@@ -41,13 +41,14 @@ package body Virtual_Panel is
             when Cmd_Com_Remap =>
                P.Com_Remap := True;
                I := I + 1;
-            when Cmd_Charge_Pump =>
+            when Cmd_DCDC =>
                if I < Data'Last then
-                  P.Charge_Pump := (Data (I + 1) = Cmd_Pump_On);
+                  P.Charge_Pump := (Data (I + 1) = Cmd_DCDC_On);
                end if;
                I := I + 2;
             when Cmd_Set_Contrast | Cmd_Clock_Divide
-               | Cmd_Multiplex | Cmd_Display_Offset | 16#D9# =>
+               | Cmd_Multiplex | Cmd_Display_Offset
+               | Cmd_Start_Line | Cmd_Precharge | Cmd_Vcom =>
                I := I + 2;
             when Page_Base .. Page_Base + Pages - 1 =>
                P.Page := Page_Index (Natural (B - Page_Base));
@@ -75,7 +76,7 @@ package body Virtual_Panel is
    begin
       for I in First .. Data'Last loop
          P.RAM (P.Page, C) := Data (I);
-         if C = Width - 1 then
+         if C = Height - 1 then
             C := 0;
          else
             C := C + 1;
@@ -132,14 +133,14 @@ package body Virtual_Panel is
 
    procedure Reset (P : in out Panel) is
    begin
-      P.RAM := (others => (others => 0));
+      P.RAM := [others => [others => 0]];
       P.Column := 0;
       P.Page := 0;
       P.Display_On := False;
       P.Charge_Pump := False;
       P.Seg_Remap := False;
       P.Com_Remap := False;
-      P.Log := (others => 0);
+      P.Log := [others => 0];
       P.Log_Len := 0;
       P.Bytes_Seen := 0;
       P.Fail_At := Natural'Last;
@@ -175,8 +176,8 @@ package body Virtual_Panel is
       X : Natural;
       Y : Natural) return Boolean
    is
-      IX : Column_Index;
-      IY : Row_Index;
+      PX : Pixel_X;
+      RY : Row_Index;
    begin
       if X > Width - 1 or else Y > Height - 1 then
          return False;
@@ -184,24 +185,16 @@ package body Virtual_Panel is
       if not (P.Display_On and then P.Charge_Pump) then
          return False;
       end if;
-      if P.Seg_Remap then
-         IX := Column_Index (Width - 1 - X);
-      else
-         IX := X;
-      end if;
-      if P.Com_Remap then
-         IY := Row_Index (Height - 1 - Y);
-      else
-         IY := Y;
-      end if;
-      return (P.RAM (Page_Of (IY), IX)
-              and Shift_Left (U8 (1), Bit_Of (IY))) /= 0;
+      PX := Pixel_X (X);
+      RY := Row_Index (Y);
+      return (P.RAM (Page_Of (PX), Column_Of (RY))
+              and Shift_Left (U8 (1), Bit_Of (PX))) /= 0;
    end Displayed_Pixel;
 
    function Displayed_Byte
      (P  : Panel;
-      OP : Page_Index;
-      OX : Column_Index) return U8
+      OP : Frame_Page_Index;
+      OX : Frame_Column_Index) return U8
    is
       Res : U8 := 0;
    begin

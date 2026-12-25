@@ -1,0 +1,108 @@
+# sx1231
+
+Hardware-agnostic, SPARK-proved driver and codec for the Semtech SX1231H /
+HopeRF RFM69HCW 915 MHz transceiver.
+
+The crate has two layers:
+
+- **`SX1231_Codec`** (`SPARK_Mode => On`): register map, 24-bit frequency
+  math, PA truth tables, RSSI conversion, and variable-length FIFO frame
+  encode/decode. All checks are proved with GNATprove.
+- **`SX1231_Driver`** (`SPARK_Mode => Off`): reset, chip ID check, 915 MHz
+  GFSK setup, listen-before-talk, transmit with automatic +20 dBm PA boost and
+  unconditional cleanup, and FIFO-drain receive over the abstract `Radio_Bus`
+  interface.
+
+The crate has zero BSP, RTOS, or HAL dependencies.
+
+## Registers and framing
+
+- `Reg_Version` (`0x10`) must read `0x24` on SX1231H silicon.
+- `Frequency_To_Frf (915_000_000)` returns `(0xE4, 0xC0, 0x00)`.
+- FIFO frame format: `[Length | Dest_Addr | Payload]`, where `Length` counts
+  `Dest_Addr` plus payload bytes.
+- Plain payload limit is 62 bytes. With AES enabled the limit is 48 bytes
+  (datasheet Section 5.5.5.2).
+- `Compute_PA_Config` uses PA_BOOST for RFM69HCW modules. At 18 .. 20 dBm it
+  returns `Ocp_Reg = 0x0F`, `Test_Pa1 = 0x5D`, and `Test_Pa2 = 0x7C`; lower
+  powers use `0x1A`, `0x55`, and `0x70`.
+
+## Usage
+
+Implement `SX1231_Driver.Radio_Bus` for your platform, then create a `Radio`
+and call the driver:
+
+```ada
+with SX1231_Codec;
+with SX1231_Driver; use SX1231_Driver;
+
+procedure Example is
+   type My_Bus is new Radio_Bus with null record;
+
+   overriding procedure SPI_Transfer
+     (Bus     : in out My_Bus;
+      Tx_Data : SX1231_Codec.Byte_Array;
+      Rx_Data : out SX1231_Codec.Byte_Array;
+      Status  : out Bus_Status)
+   is
+   begin
+      Rx_Data := (others => 0);
+      Status := Bus_Status.Ok;
+   end SPI_Transfer;
+
+   overriding procedure Set_Reset
+     (Bus : in out My_Bus; Active : Boolean) is
+   begin
+      null;
+   end Set_Reset;
+
+   overriding function Read_DIO0 (Bus : My_Bus) return Boolean is
+     (False);
+
+   overriding procedure Delay_Us
+     (Bus : in out My_Bus; Us : Positive) is
+   begin
+      null;
+   end Delay_Us;
+
+   overriding function Now_Ms (Bus : My_Bus) return SX1231_Codec.U64 is
+     (0);
+
+   Bus     : My_Bus;
+   R       : Radio;
+   St      : Status_Code;
+   Payload : constant SX1231_Codec.Byte_Array := (1 => 16#42#);
+begin
+   Initialize (R, Bus, (others => <>), St);
+   if St = Ok then
+      Transmit (R, Bus, 16#FF#, Payload, St);
+   end if;
+end Example;
+```
+
+`Transmit` checks the RSSI first while in RX, switches to standby, writes the
+frame to FIFO in one burst, enters TX, and polls DIO0 or the `PacketSent` IRQ
+bit for up to 100 ms. It always reverts `Reg_Test_Pa1`, `Reg_Test_Pa2`,
+`Reg_Ocp`, and `Reg_Dio_Mapping_1`, then returns the radio to RX, even on a
+timeout or SPI fault.
+
+`Receive` reads RSSI and one FIFO length byte, validates the length, burst
+reads the frame, decodes it, and leaves the radio in RX so additional queued
+frames stay ready. Malformed lengths return `Err_Bad_Frame` without raising
+`Constraint_Error`.
+
+## Build, proof, and self-test
+
+```sh
+cd crates/sx1231
+alr build
+gnatprove -P sx1231.gpr -j1
+gnatmake -P tests/sx1231_selftest.gpr
+./tests/bin/sx1231_selftest
+```
+
+An RP2040 HAL SPI adapter is available in the companion crate `sx1231_rp2040`.
+
+## License
+
+MIT. See `LICENSE`.

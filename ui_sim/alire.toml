@@ -12,9 +12,11 @@ tags = []
 executables = ["ui_sim"]
 
 [[depends-on]]
-gfx_1bit = "~0.1.0-dev"
-sh1107 = "~0.1.0-dev"
+app_ui = "~0.1.0"
+gfx_1bit = "~0.1.0"
+sh1107 = "~0.1.0"
 
 [[pins]]
-gfx_1bit = { path='../gfx_1bit' }
-sh1107 = { path='../sh1107' }
+app_ui = { path='../app_ui' }
+gfx_1bit = { path='../crates/gfx_1bit' }
+sh1107 = { path='../crates/sh1107' }
