@@ -11,8 +11,41 @@ package SX1231_Net.Dedupe is
 
    type Dedupe_Result is (New_Frame, Duplicate);
 
+   --  True when Seq is inside the duplicate window behind Last_Seq.
    function Is_Duplicate (Last_Seq : U8; Seq : U8) return Boolean is
      (Last_Seq - Seq < U8 (Duplicate_Window));
+
+   --  Query the dedupe table for (Src, Seq) without modifying it. An
+   --  unknown peer yields False.
+   function Is_Duplicate
+     (T   : SX1231_Net.Peer_Table;
+      Src : U8;
+      Seq : U8) return Boolean
+   with Pre => SX1231_Net.Peer_Table_Invariant (T),
+        Post =>
+          Is_Duplicate'Result =
+            (for some I in SX1231_Net.Peer_Array'Range =>
+               T.Entries (I).Used
+               and then T.Entries (I).Src = Src
+               and then Is_Duplicate (T.Entries (I).Last_Seq, Seq));
+
+   --  Record a received (Src, Seq) pair without checking for a
+   --  duplicate. Updates an existing peer, fills the first unused slot,
+   --  or (when full) replaces the Next_Evict slot and advances
+   --  Next_Evict cyclically. (The name is Record_Peer because Record is
+   --  an Ada reserved word.)
+   procedure Record_Peer
+     (T   : in out SX1231_Net.Peer_Table;
+      Src : U8;
+      Seq : U8)
+   with Pre => SX1231_Net.Peer_Table_Invariant (T),
+        Post =>
+          SX1231_Net.Peer_Table_Invariant (T)
+          and then
+            (for some I in SX1231_Net.Peer_Array'Range =>
+               T.Entries (I).Used
+               and then T.Entries (I).Src = Src
+               and then T.Entries (I).Last_Seq = Seq);
 
    --  Record a received (Src, Seq) pair and report whether it is new.
    --  A duplicate leaves the table unchanged. A new pair updates an

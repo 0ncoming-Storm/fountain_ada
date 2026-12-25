@@ -6,13 +6,35 @@ with SX1231_Net.Frame_Codec;
 package body SX1231_Net is
 
    use type U64;
-   use type Dedupe.Dedupe_Result;
    use type Frame_Codec.Frame_Kind;
 
    Max_Drain_Per_Service : constant := 8;
 
    function Outstanding_Sends (L : Link) return Natural is
      (if L.State in Waiting_Ack | Retry_Gap then 1 else 0);
+
+   function Rx_Ring_Invariant (L : Link) return Boolean is
+     (L.Rx_Count <= Max_Rx_Buffered
+      and then L.Rx_Head in Rx_Slot_Index'Range
+      and then L.Rx_Tail in Rx_Slot_Index'Range
+      and then L.Rx_Tail =
+        Rx_Slot_Of (L.Rx_Head, Rx_Count_Offset (L.Rx_Count))
+      and then
+        (if L.Rx_Count > 0
+         then L.Rx_Slots (Rx_Slot_Of (L.Rx_Head, 0)).Valid
+         else not L.Rx_Slots (Rx_Slot_Of (L.Rx_Head, 0)).Valid)
+      and then
+        (if L.Rx_Count > 1
+         then L.Rx_Slots (Rx_Slot_Of (L.Rx_Head, 1)).Valid
+         else not L.Rx_Slots (Rx_Slot_Of (L.Rx_Head, 1)).Valid)
+      and then
+        (if L.Rx_Count > 2
+         then L.Rx_Slots (Rx_Slot_Of (L.Rx_Head, 2)).Valid
+         else not L.Rx_Slots (Rx_Slot_Of (L.Rx_Head, 2)).Valid)
+      and then
+        (if L.Rx_Count > 3
+         then L.Rx_Slots (Rx_Slot_Of (L.Rx_Head, 3)).Valid
+         else not L.Rx_Slots (Rx_Slot_Of (L.Rx_Head, 3)).Valid));
 
    function Link_Invariant (L : Link) return Boolean is
      (Outstanding_Sends (L) <= 1
@@ -28,7 +50,8 @@ package body SX1231_Net is
            not L.Attempt_Pending
            and then L.State in Idle | Delivered | Failed
          else True)
-      and then Peer_Table_Invariant (L.Peers));
+      and then Peer_Table_Invariant (L.Peers)
+      and then Rx_Ring_Invariant (L));
 
    procedure Configure (L : in out Link; Config : Net_Config) is
    begin
@@ -47,10 +70,12 @@ package body SX1231_Net is
       L.Gap_Started := 0;
       L.Faulted := False;
       L.Peers := (others => <>);
-      L.Rx_Valid := False;
-      L.Rx_Src := 0;
-      L.Rx_Len := 0;
-      L.Rx_Payload := [others => 0];
+      L.Rx_Head := 1;
+      L.Rx_Tail := 1;
+      L.Rx_Count := 0;
+      L.Rx_Slots :=
+        [others => (Valid => False, Src => 0, Len => 0,
+                    Payload => [others => 0])];
       L.Data_Pending := False;
       L.Dup_Pending := False;
       L.Complete_Pending := False;
@@ -181,6 +206,49 @@ package body SX1231_Net is
          Decode_Ok   => Decode_Ok);
    end Decode_Incoming;
 
+   procedure Append_Rx
+     (L       : in out Link;
+      Src     : U8;
+      Len     : Net_Length;
+      Payload : Net_Buffer)
+   with Pre => Link_Invariant (L)
+     and then L.Rx_Count < Max_Rx_Buffered,
+        Post => Link_Invariant (L)
+   is
+      Idx : constant Rx_Slot_Index := L.Rx_Tail;
+   begin
+      L.Rx_Slots (Idx) :=
+        (Valid => True, Src => Src, Len => Len, Payload => Payload);
+      L.Rx_Count := L.Rx_Count + 1;
+      L.Rx_Tail := Next_Rx_Slot (L.Rx_Tail);
+   end Append_Rx;
+
+   procedure Dequeue_Rx
+     (L       : in out Link;
+      Src     : out U8;
+      Payload : out Net_Buffer;
+      Len     : out Net_Length)
+   with Pre => Link_Invariant (L) and then L.Rx_Count > 0,
+        Post => Link_Invariant (L)
+   is
+      Idx : constant Rx_Slot_Index := L.Rx_Head;
+   begin
+      Src := L.Rx_Slots (Idx).Src;
+      Len := L.Rx_Slots (Idx).Len;
+      Payload := [others => 0];
+      for K in 1 .. L.Rx_Slots (Idx).Len loop
+         pragma Loop_Invariant
+           (for all J in 1 .. K - 1 =>
+              Payload (J) = L.Rx_Slots (Idx).Payload (J));
+         pragma Loop_Variant (Increases => K);
+         Payload (K) := L.Rx_Slots (Idx).Payload (K);
+      end loop;
+      L.Rx_Slots (Idx) :=
+        (Valid => False, Src => 0, Len => 0, Payload => [others => 0]);
+      L.Rx_Count := L.Rx_Count - 1;
+      L.Rx_Head := Next_Rx_Slot (L.Rx_Head);
+   end Dequeue_Rx;
+
    procedure Service
      (L     : in out Link;
       Radio : in out Link_Radio'Class;
@@ -200,7 +268,6 @@ package body SX1231_Net is
       Payload      : Net_Buffer := [others => 0];
       Payload_Len  : Net_Length := 0;
       Decode_Ok    : Boolean := False;
-      Dedup_Res    : Dedupe.Dedupe_Result := Dedupe.New_Frame;
       Received_New : Boolean := False;
       Ack_Frame    : Frame_Buffer := [others => 0];
       Ack_Len      : Natural := 0;
@@ -249,26 +316,32 @@ package body SX1231_Net is
                      if Dest = L.Cfg.Node_Addr
                        or else Dest = L.Cfg.Broadcast_Addr
                      then
-                        Dedupe.Check_And_Update
-                          (L.Peers, Src, Seq, Dedup_Res);
-                        if Dedup_Res = Dedupe.New_Frame then
-                           L.Rx_Valid := True;
-                           L.Rx_Src := Src;
-                           L.Rx_Len := Payload_Len;
-                           L.Rx_Payload := Payload;
+                        if Dedupe.Is_Duplicate (L.Peers, Src, Seq) then
+                           L.Dup_Pending := True;
+                           if Dest /= L.Cfg.Broadcast_Addr then
+                              Encode_Ack
+                                (L.Cfg.Node_Addr, Seq, Ack_Frame, Ack_Len);
+                              Radio.Send_Frame
+                                (Src, Ack_Frame (1 .. Ack_Len), Ack_St);
+                              if Ack_St = Tx_Fault then
+                                 Enter_Fault (L);
+                                 exit;
+                              end if;
+                           end if;
+                        elsif L.Rx_Count < Max_Rx_Buffered then
+                           Dedupe.Record_Peer (L.Peers, Src, Seq);
+                           Append_Rx (L, Src, Payload_Len, Payload);
                            L.Data_Pending := True;
                            Received_New := True;
-                        else
-                           L.Dup_Pending := True;
-                        end if;
-                        if Dest /= L.Cfg.Broadcast_Addr then
-                           Encode_Ack
-                             (L.Cfg.Node_Addr, Seq, Ack_Frame, Ack_Len);
-                           Radio.Send_Frame
-                             (Src, Ack_Frame (1 .. Ack_Len), Ack_St);
-                           if Ack_St = Tx_Fault then
-                              Enter_Fault (L);
-                              exit;
+                           if Dest /= L.Cfg.Broadcast_Addr then
+                              Encode_Ack
+                                (L.Cfg.Node_Addr, Seq, Ack_Frame, Ack_Len);
+                              Radio.Send_Frame
+                                (Src, Ack_Frame (1 .. Ack_Len), Ack_St);
+                              if Ack_St = Tx_Fault then
+                                 Enter_Fault (L);
+                                 exit;
+                              end if;
                            end if;
                         end if;
                      end if;
@@ -386,17 +459,8 @@ package body SX1231_Net is
       Src := 0;
       Payload := [others => 0];
       Len := 0;
-      if L.Rx_Valid then
-         Src := L.Rx_Src;
-         Len := L.Rx_Len;
-         for K in 1 .. L.Rx_Len loop
-            pragma Loop_Invariant
-              (for all J in 1 .. K - 1 =>
-                 Payload (J) = L.Rx_Payload (J));
-            pragma Loop_Variant (Increases => K);
-            Payload (K) := L.Rx_Payload (K);
-         end loop;
-         L.Rx_Valid := False;
+      if L.Rx_Count > 0 then
+         Dequeue_Rx (L, Src, Payload, Len);
          St := Fetched;
       else
          St := No_Data;

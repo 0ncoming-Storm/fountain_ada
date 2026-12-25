@@ -183,6 +183,28 @@ procedure SX1231_Net_Selftest is
          Decode_Ok => Dec_Ok);
       Check (not Dec_Ok, "decode kind plus reserved rejected");
 
+      --  ACK header plus one payload byte must be rejected and zeroed.
+      Raw := [others => 0];
+      Raw (1) := 16#80#;
+      Raw (2) := 16#05#;
+      Raw (3) := 16#07#;
+      Raw (4) := 16#44#;
+      Kind := Ack_Frame;
+      Src := 77;
+      Seq := 77;
+      Out_Buf := [others => 16#55#];
+      Out_Len := 5;
+      Decode_Frame
+        (Raw => Raw, Raw_Len => Header_Size + 1,
+         Kind => Kind, Src => Src, Seq => Seq,
+         Payload => Out_Buf, Payload_Len => Out_Len,
+         Decode_Ok => Dec_Ok);
+      Check (not Dec_Ok, "decode ACK with payload rejected");
+      Check (Kind = Data_Frame and then Src = 0 and then Seq = 0
+             and then Out_Len = 0, "decode ACK with payload zero fields");
+      Check ((for all I in Out_Buf'Range => Out_Buf (I) = 0),
+             "decode ACK with payload zero payload");
+
       Put_Line ("PASS frame codec");
    end Test_Frame_Codec;
 
@@ -223,6 +245,18 @@ procedure SX1231_Net_Selftest is
       Check (T.Next_Evict = 2, "dedupe next evict advances");
       Check (Peer_Table_Invariant (T), "dedupe full invariant");
       Expect (2, 230, Duplicate, "dedupe surviving peer still tracked");
+
+      --  Peek and record are separate operations.
+      declare
+         Q : Peer_Table;
+      begin
+         Check (not Is_Duplicate (Q, 42, 7), "dedupe query unknown false");
+         Record_Peer (Q, 42, 7);
+         Check (Is_Duplicate (Q, 42, 7), "dedupe query recorded duplicate");
+         Check (not Is_Duplicate (Q, 42, 20),
+                "dedupe query outside window false");
+         Check (Peer_Table_Invariant (Q), "dedupe query record invariant");
+      end;
       Put_Line ("PASS dedupe");
    end Test_Dedupe;
 
@@ -910,6 +944,222 @@ procedure SX1231_Net_Selftest is
       Put_Line ("PASS late ack ignored");
    end Test_Late_Ack;
 
+   procedure Test_Rx_Ring_Fifo is
+      LB : Link;
+      Ev : Link_Event := Nothing;
+      P1 : constant Byte_Array (1 .. 2) := [16#A1#, 16#A2#];
+      P2 : constant Byte_Array (1 .. 2) := [16#B1#, 16#B2#];
+      P3 : constant Byte_Array (1 .. 2) := [16#C1#, 16#C2#];
+   begin
+      Reset_Medium;
+      Configure_Link (LB, 2);
+      Inject (Shared_M, 2, Data_Frame, 1, 0, P1);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ring fifo recv one");
+      Inject (Shared_M, 2, Data_Frame, 1, 1, P2);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ring fifo recv two");
+      Inject (Shared_M, 2, Data_Frame, 1, 2, P3);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ring fifo recv three");
+      Check (Shared_M.Ack_Attempts = 3, "ring fifo three acks");
+      Fetch_Expect (LB, 1, P1, "ring fifo first");
+      Fetch_Expect (LB, 1, P2, "ring fifo second");
+      Fetch_Expect (LB, 1, P3, "ring fifo third");
+      Fetch_Empty (LB, "ring fifo fourth");
+      Put_Line ("PASS rx ring fifo");
+   end Test_Rx_Ring_Fifo;
+
+   procedure Test_Rx_Ring_Full is
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      P0    : constant Byte_Array (1 .. 1) := [16#10#];
+      P1    : constant Byte_Array (1 .. 1) := [16#11#];
+      P2    : constant Byte_Array (1 .. 1) := [16#12#];
+      P3    : constant Byte_Array (1 .. 1) := [16#13#];
+      P4    : constant Byte_Array (1 .. 1) := [16#14#];
+      A_Bef : Natural := 0;
+   begin
+      Reset_Medium;
+      Configure_Link (LB, 2);
+      Inject (Shared_M, 2, Data_Frame, 1, 0, P0);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ring full fill zero");
+      Inject (Shared_M, 2, Data_Frame, 1, 1, P1);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ring full fill one");
+      Inject (Shared_M, 2, Data_Frame, 1, 2, P2);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ring full fill two");
+      Inject (Shared_M, 2, Data_Frame, 1, 3, P3);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ring full fill three");
+      Check (Shared_M.Ack_Attempts = 4, "ring full four acks");
+
+      --  Fifth new DATA while full: no ACK, not stored, no dedupe update.
+      A_Bef := Shared_M.Ack_Attempts;
+      Inject (Shared_M, 2, Data_Frame, 1, 4, P4);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Nothing, "ring full fifth ignored event");
+      Check (Shared_M.Ack_Attempts = A_Bef, "ring full fifth no ack");
+
+      --  Duplicate of a buffered Seq still re-ACKs while full.
+      Inject (Shared_M, 2, Data_Frame, 1, 1, P1);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Duplicate_Dropped, "ring full duplicate event");
+      Check (Shared_M.Ack_Attempts = A_Bef + 1, "ring full duplicate re-acks");
+
+      --  Free one slot, then the sender's retransmission of Seq 4 is
+      --  accepted exactly once.
+      Fetch_Expect (LB, 1, P0, "ring full free oldest");
+      Inject (Shared_M, 2, Data_Frame, 1, 4, P4);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "ring full retransmit accepted");
+      Check (Shared_M.Ack_Attempts = A_Bef + 2, "ring full retransmit acked");
+      Fetch_Expect (LB, 1, P1, "ring full keep second");
+      Fetch_Expect (LB, 1, P2, "ring full keep third");
+      Fetch_Expect (LB, 1, P3, "ring full keep fourth");
+      Fetch_Expect (LB, 1, P4, "ring full retransmit stored");
+      Fetch_Empty (LB, "ring full empty");
+
+      --  A further duplicate of Seq 4 is dropped, not stored again.
+      Inject (Shared_M, 2, Data_Frame, 1, 4, P4);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Duplicate_Dropped, "ring full late duplicate dropped");
+      Fetch_Empty (LB, "ring full late duplicate");
+      Put_Line ("PASS rx ring full");
+   end Test_Rx_Ring_Full;
+
+   procedure Test_Busy_Submit is
+      LA : Link;
+      Ev : Link_Event := Nothing;
+      St : Submit_Status := Submitted;
+      P  : constant Byte_Array (1 .. 1) := [16#21#];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Start_Send (LA, 2, P, St);
+      Check (St = Submitted, "busy submit first");
+      Start_Send (LA, 2, P, St);
+      Check (St = Err_Busy, "busy submit second busy");
+      LA.Service (Shared_A, Ev);
+      Check (Shared_M.Data_Attempts = 1, "busy submit one in flight");
+      Put_Line ("PASS busy submit");
+   end Test_Busy_Submit;
+
+   procedure Test_Too_Long is
+      LA  : Link;
+      Ev  : Link_Event := Nothing;
+      St  : Submit_Status := Submitted;
+      P60 : Byte_Array (1 .. 60) := [others => 16#5A#];
+      P   : constant Byte_Array (1 .. 1) := [16#2A#];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Start_Send (LA, 2, P60, St);
+      Check (St = Err_Too_Long, "too long rejected");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_Attempts = 0,
+             "too long nothing queued");
+      Start_Send (LA, 2, P, St);
+      Check (St = Submitted, "too long valid accepted");
+      Put_Line ("PASS too long");
+   end Test_Too_Long;
+
+   procedure Test_Wrong_Dest is
+      LB : Link;
+      Ev : Link_Event := Nothing;
+      P  : constant Byte_Array (1 .. 2) := [16#31#, 16#32#];
+   begin
+      Reset_Medium;
+      Configure_Link (LB, 2);
+      Inject (Shared_M, 3, Data_Frame, 1, 0, P);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Nothing, "wrong dest ignored event");
+      Check (Shared_M.Ack_Attempts = 0 and then Shared_M.Ack_On_Air = 0,
+             "wrong dest no ack");
+      Fetch_Empty (LB, "wrong dest");
+      Put_Line ("PASS wrong dest");
+   end Test_Wrong_Dest;
+
+   procedure Test_Wrong_Ack is
+      LA    : Link;
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      St    : Submit_Status := Submitted;
+      P     : constant Byte_Array (1 .. 1) := [16#41#];
+      Empty : constant Byte_Array (1 .. 0) := [others => 0];
+      D_Bef : Natural := 0;
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1);
+      Configure_Link (LB, 2);
+      Start_Send (LA, 2, P, St);
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_On_Air = 1,
+             "wrong ack data sent");
+      D_Bef := Shared_M.Data_Attempts;
+
+      --  ACK addressed to us but with wrong Src is ignored.
+      Inject (Shared_M, 1, Ack_Frame, 3, 0, Empty);
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Send_Result (LA) = Pending,
+             "wrong ack src ignored");
+
+      --  ACK from the right peer with wrong Seq is ignored.
+      Inject (Shared_M, 1, Ack_Frame, 2, 1, Empty);
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Send_Result (LA) = Pending,
+             "wrong ack seq ignored");
+      Check (Shared_M.Data_Attempts = D_Bef and then Shared_M.Data_On_Air = 1,
+             "wrong ack no retransmit");
+
+      --  The correct ACK completes the send normally.
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "wrong ack peer received data");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = Delivered,
+             "wrong ack correct ack delivers");
+      Fetch_Expect (LB, 1, P, "wrong ack");
+      Put_Line ("PASS wrong ack src and seq");
+   end Test_Wrong_Ack;
+
+   procedure Test_Mixed_Busy is
+      LA : Link;
+      Ev : Link_Event := Nothing;
+      St : Submit_Status := Submitted;
+      P  : constant Byte_Array (1 .. 1) := [16#51#];
+   begin
+      Reset_Medium;
+      Configure_Link (LA, 1, Max_A => 3);
+      Shared_M.All_Busy := True;
+      Start_Send (LA, 2, P, St);
+      Check (St = Submitted, "mixed busy submitted");
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Send_Result (LA) = Pending
+             and then Shared_M.Data_Attempts = 1
+             and then Shared_M.Data_On_Air = 0, "mixed first attempt busy");
+      Shared_M.All_Busy := False;
+      Shared_M.Clock := Shared_M.Clock + 5;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_Attempts = 2
+             and then Shared_M.Data_On_Air = 1, "mixed second attempt sent");
+      Shared_M.Clock := Shared_M.Clock + 31;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing, "mixed timeout enters retry gap");
+      Shared_M.Clock := Shared_M.Clock + 5;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Nothing and then Shared_M.Data_Attempts = 3
+             and then Shared_M.Data_On_Air = 2, "mixed third attempt sent");
+      Shared_M.Clock := Shared_M.Clock + 31;
+      LA.Service (Shared_A, Ev);
+      Check (Ev = Send_Completed and then Send_Result (LA) = No_Ack,
+             "mixed result no ack");
+      Check (Shared_M.Data_Attempts = 3 and then Shared_M.Data_On_Air = 2,
+             "mixed exact attempts");
+      Put_Line ("PASS mixed busy and sent");
+   end Test_Mixed_Busy;
+
 begin
    Test_Frame_Codec;
    Test_Dedupe;
@@ -924,5 +1174,12 @@ begin
    Test_Dedupe_Window;
    Test_Peer_Eviction;
    Test_Late_Ack;
+   Test_Rx_Ring_Fifo;
+   Test_Rx_Ring_Full;
+   Test_Busy_Submit;
+   Test_Too_Long;
+   Test_Wrong_Dest;
+   Test_Wrong_Ack;
+   Test_Mixed_Busy;
    Put_Line ("SELFTEST OK");
 end SX1231_Net_Selftest;

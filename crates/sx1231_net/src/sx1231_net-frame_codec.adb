@@ -80,6 +80,11 @@ package body SX1231_Net.Frame_Codec is
       if (Ctrl and SX1231_Net.Ctrl_Reserved_Mask) /= 0 then
          return;
       end if;
+      if (Ctrl and SX1231_Net.Ctrl_Kind_Mask) /= 0
+        and then Raw_Len > SX1231_Net.Header_Size
+      then
+         return;
+      end if;
 
       Decode_Ok := True;
       Kind := (if (Ctrl and SX1231_Net.Ctrl_Kind_Mask) /= 0

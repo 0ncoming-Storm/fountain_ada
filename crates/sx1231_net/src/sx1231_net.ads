@@ -27,6 +27,10 @@ package SX1231_Net is
    subtype Net_Buffer is Byte_Array (1 .. Max_Net_Payload);
    subtype Frame_Buffer is Byte_Array (1 .. Max_Frame_Size);
 
+   --  Receiver ring capacity: this many new DATA frames can wait unread
+   --  before the receiver refuses new DATA.
+   Max_Rx_Buffered : constant := 4;
+
    --  Per-peer dedupe table. Entries are used at most once per Src.
    --  Next_Evict is the deterministic round-robin slot for a new peer
    --  when the table is full.
@@ -118,6 +122,7 @@ package SX1231_Net is
 
    procedure Configure (L : in out Link; Config : Net_Config)
    with Global => null,
+        Pre'Class => Config.Node_Addr /= Config.Broadcast_Addr,
         Post => Link_Invariant (L);
 
    procedure Start_Send
@@ -151,6 +156,8 @@ package SX1231_Net is
    with Pre'Class => Link_Invariant (L),
         Global => null;
 
+   --  Dequeue the oldest buffered DATA frame, or return No_Data with
+   --  zeroed outputs when the receive ring is empty.
    procedure Get_Received
      (L       : in out Link;
       Src     : out U8;
@@ -162,13 +169,49 @@ package SX1231_Net is
         Post => Link_Invariant (L);
 
    --  Clear a radio fault so sends can be accepted again. Dedupe
-   --  history and any unread received payload are preserved.
+   --  history and any unread received frames are preserved.
    procedure Reinitialize (L : in out Link)
    with Pre'Class => Link_Invariant (L),
         Global => null,
         Post => Link_Invariant (L);
 
 private
+
+   subtype Rx_Offset is Natural range 0 .. Max_Rx_Buffered - 1;
+   subtype Rx_Count_Type is Natural range 0 .. Max_Rx_Buffered;
+   type Rx_Slot_Index is range 1 .. Max_Rx_Buffered;
+
+   function Next_Rx_Slot
+     (I : Rx_Slot_Index) return Rx_Slot_Index
+   is (if I = Max_Rx_Buffered then 1 else I + 1);
+
+   function Rx_Slot_Of
+     (Head : Rx_Slot_Index; Offset : Rx_Offset) return Rx_Slot_Index
+   is
+     (case Offset is
+         when 0 => Head,
+         when 1 => Next_Rx_Slot (Head),
+         when 2 => Next_Rx_Slot (Next_Rx_Slot (Head)),
+         when 3 => Next_Rx_Slot (Next_Rx_Slot (Next_Rx_Slot (Head))));
+
+   function Rx_Count_Offset
+     (Count : Rx_Count_Type) return Rx_Offset
+   is
+     (case Count is
+         when 0 => 0,
+         when 1 => 1,
+         when 2 => 2,
+         when 3 => 3,
+         when 4 => 0);
+
+   type Rx_Slot is record
+      Valid   : Boolean := False;
+      Src     : U8 := 0;
+      Len     : Net_Length := 0;
+      Payload : Net_Buffer := [others => 0];
+   end record;
+
+   type Rx_Slot_Array is array (Rx_Slot_Index) of Rx_Slot;
 
    type Send_State is
      (Idle, Waiting_Ack, Retry_Gap, Delivered, Failed);
@@ -189,10 +232,12 @@ private
       Gap_Started      : U64 := 0;
       Faulted          : Boolean := False;
       Peers            : Peer_Table;
-      Rx_Valid         : Boolean := False;
-      Rx_Src           : U8 := 0;
-      Rx_Len           : Net_Length := 0;
-      Rx_Payload       : Net_Buffer := [others => 0];
+      Rx_Head          : Rx_Slot_Index := 1;
+      Rx_Tail          : Rx_Slot_Index := 1;
+      Rx_Count         : Natural range 0 .. Max_Rx_Buffered := 0;
+      Rx_Slots         : Rx_Slot_Array :=
+        [others => (Valid => False, Src => 0, Len => 0,
+                    Payload => [others => 0])];
       Data_Pending     : Boolean := False;
       Dup_Pending      : Boolean := False;
       Complete_Pending : Boolean := False;

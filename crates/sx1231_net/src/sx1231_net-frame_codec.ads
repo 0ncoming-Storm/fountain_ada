@@ -44,8 +44,9 @@ package SX1231_Net.Frame_Codec is
                     Frame (I) = 0));
 
    --  Validate and split a raw net frame. Decode_Ok holds exactly when
-   --  the length is in range and the reserved Ctrl bits are zero. On
-   --  failure every output is zeroed and Kind = Data_Frame.
+   --  the length is in range, the reserved Ctrl bits are zero, and an
+   --  ACK frame carries no payload (Raw_Len = Header_Size). On failure
+   --  every output is zeroed and Kind = Data_Frame.
    procedure Decode_Frame
      (Raw         : Byte_Array;
       Raw_Len     : Natural;
@@ -62,7 +63,10 @@ package SX1231_Net.Frame_Codec is
              (Raw_Len in SX1231_Net.Header_Size .. SX1231_Net.Max_Frame_Size
               and then Raw_Len <= Raw'Length
               and then
-                (Raw (Raw'First) and SX1231_Net.Ctrl_Reserved_Mask) = 0))
+                (Raw (Raw'First) and SX1231_Net.Ctrl_Reserved_Mask) = 0
+              and then
+                ((Raw (Raw'First) and SX1231_Net.Ctrl_Kind_Mask) = 0
+                 or else Raw_Len = SX1231_Net.Header_Size)))
           and then
             (if Decode_Ok then
                Kind =

@@ -13,9 +13,10 @@ glue described below:
   a delay.
 - **`SX1231_Net.Frame_Codec`** (`SPARK_Mode (On)`): pure wire encode/decode
   for the 3-byte header and payload, with exact success postconditions.
-- **`SX1231_Net.Dedupe`** (`SPARK_Mode (On)`): per-peer sequence tracking and
-  the dedupe table update (`Check_And_Update`), proved to preserve the peer
-  table invariant.
+- **`SX1231_Net.Dedupe`** (`SPARK_Mode (On)`): per-peer sequence tracking. It
+  separates the pure query `Is_Duplicate` (unknown peer = `False`), the table
+  update `Record_Peer` (named so because `Record` is an Ada reserved word),
+  and `Check_And_Update`, proved to preserve the peer table invariant.
 - **`SX1231_Net.SX1231_Link`**: adapter from `Link_Radio` to
   `SX1231_Driver.Radio` over `SX1231_Driver.Radio_Bus`.
 
@@ -30,10 +31,13 @@ A net frame is carried in the radio payload:
 | 3 | `Seq` | Sequence number, wraps modulo 256. |
 | 4 .. | Payload | DATA only; up to `Max_Net_Payload = 59` bytes. |
 
-`Header_Size = 3`, `Max_Frame_Size = 62`, and `Max_Net_Payload = 59` are
-public constants. `Net_Config` carries `Node_Addr`, `Broadcast_Addr`
-(default `16#FF#`), `Ack_Window_Ms` (1 .. 1000, default 30), `Max_Attempts`
-(1 .. 10, default 3), and `Retry_Gap_Ms` (0 .. 100, default 5).
+`Header_Size = 3`, `Max_Frame_Size = 62`, `Max_Net_Payload = 59`, and
+`Max_Rx_Buffered = 4` are public constants. `Net_Config` carries `Node_Addr`,
+`Broadcast_Addr` (default `16#FF#`), `Ack_Window_Ms` (1 .. 1000, default 30),
+`Max_Attempts` (1 .. 10, default 3), and `Retry_Gap_Ms` (0 .. 100, default 5).
+`Node_Addr` and `Broadcast_Addr` must differ; `Configure` has that
+precondition. `Decode_Frame` rejects an ACK frame that carries payload bytes:
+only a 3-byte ACK header is accepted.
 
 ## Sender policy
 
@@ -62,19 +66,25 @@ public constants. `Net_Config` carries `Node_Addr`, `Broadcast_Addr`
   stopping early on an empty receive, a fault, or the first new DATA payload.
   A frame is accepted only when `Recv_Frame` returns `Rx_Frame` and the codec
   accepts the header; malformed frames are ignored.
-- DATA for `Node_Addr` or `Broadcast_Addr` is checked against the dedupe table.
-  A new payload is stored in the single receive slot and reported as
-  `Data_Received`; a duplicate is reported as `Duplicate_Dropped` and is not
-  stored again.
+- The receive path holds a 4-slot FIFO ring (`Max_Rx_Buffered = 4`, with
+  head, tail, and count state covered by `Link_Invariant`). DATA for
+  `Node_Addr` or `Broadcast_Addr` is checked against the dedupe table without
+  modifying it (`Is_Duplicate`). New DATA with a free slot is appended, its
+  `(Src, Seq)` is recorded, and it is reported as `Data_Received`. New DATA
+  when the ring is full is dropped: it is not stored, not acknowledged, and
+  its `(Src, Seq)` is not recorded, so a retransmission of that `Seq` is
+  accepted once a slot frees. A duplicate is reported as
+  `Duplicate_Dropped` and is not stored again.
 - A new or duplicate unicast DATA frame is acknowledged by sending an ACK
   frame with `Src = Node_Addr` and the received `Seq` back to the sender.
-  Broadcast DATA is delivered but never ACKed.
+  Duplicates are re-acknowledged immediately even when the ring is full.
+  Broadcast DATA is delivered but never ACKed; a full ring also drops a new
+  broadcast without recording dedupe.
 - Dedupe is per peer over a 16-sequence window: `Last_Seq - Seq < 16` (mod
   256) is a duplicate. The table holds `Max_Peers = 8` peers; a new peer when
   full evicts the deterministic round-robin slot `Next_Evict`.
-- `Get_Received` returns `Fetched` once and clears the slot, or `No_Data` with
-  zeroed outputs. The receive slot holds one payload: a later new DATA frame
-  overwrites an unread one.
+- `Get_Received` dequeues the oldest stored frame and returns `Fetched` once
+  per stored frame, or `No_Data` with zeroed outputs when the ring is empty.
 - Event priority within one `Service` call is `Data_Received`, then
   `Duplicate_Dropped`, then `Send_Completed`, then `Nothing`.
 
@@ -197,12 +207,12 @@ GNATprove level 2 and a 30 s timeout.
 
 | Package | SPARK mode | Proved checks | Unproved | Notes |
 | --- | --- | --- | --- | --- |
-| `SX1231_Net` | On | 83 | 0 | Sender/receiver state machine, `Outstanding_Sends <= 1`, fault/reinitialize contracts. |
-| `SX1231_Net.Frame_Codec` | On | 69 | 0 | Exact encode/decode success characterizations. |
-| `SX1231_Net.Dedupe` | On | 21 | 0 | Peer table invariant, duplicate preservation, new-frame recording. |
+| `SX1231_Net` | On | 100 | 0 | Sender/receiver state machine, 4-slot receive ring invariant, `Outstanding_Sends <= 1`, fault/reinitialize contracts. |
+| `SX1231_Net.Frame_Codec` | On | 70 | 0 | Exact encode/decode success characterizations; ACK with payload rejected. |
+| `SX1231_Net.Dedupe` | On | 40 | 0 | Peer table invariant, separate query/record operations, duplicate preservation, new-frame recording. |
 | `SX1231_Net.SX1231_Link` | On | 30 | 0 | Status mapping, loop bounds, membership in `Link_Radio`. |
 | `Conv_Pkg` and `Glue` | Off | 0 | 0 | Documented TCB glue for bus address conversion and driver calls. |
-| Crate total | On | 203 | 0 | Sum of the four package rows; the canonical run with the `sx1231` dependency proves 502 checks, 0 unproved. |
+| Crate total | On | 240 | 0 | Sum of the four package rows; the canonical run with the `sx1231` dependency proves 539 checks, 0 unproved. |
 
 Counting method: each row counts every passed check reported per unit (flow
 checks plus proof checks); the crate total is the sum of its package rows.
@@ -213,9 +223,8 @@ checks plus proof checks); the crate total is the sum of its package rows.
 - RTOS tasks, interrupt handlers, and board-specific bindings.
 - Multi-hop routing, retransmission of broadcast DATA, and encryption/AES.
 - Fragmentation or reassembly beyond the 59-byte payload limit.
-- More than one outstanding acknowledged send, and a multi-slot receive queue
-  (there is one receive payload slot; a newer DATA frame overwrites an unread
-  one).
+- More than one outstanding acknowledged send, and a receive ring larger
+  than `Max_Rx_Buffered = 4` frames.
 - A separate ACK queue/retry timer; ACK loss is repaired by DATA retransmit
   and duplicate detection as described above.
 
