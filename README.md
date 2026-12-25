@@ -58,6 +58,10 @@ The SH1107 coordinate mapping is:
 - `crates/sx1231_net/`: SPARK-proved hardware-agnostic acknowledged-transfer
   link layer for packet radios (`SX1231_Net`, `Frame_Codec`, `Dedupe`, and the
   `SX1231_Link` adapter) with a fault-injection self-test.
+- `radio_tx/`: headless Feather RP2040 wall-wart beacon on `sx1231_net`
+  (no USB stack, RTC, or I2C); sends 4 Hz sequenced `S=,T=` beacons.
+- `radio_rx/`: Feather RP2040 logging hub on `sx1231_net` with the frozen
+  `STAT`/`LOSS`/`RESYNC` serial contract and an OLED delivery dashboard.
 - `SPEC.md`: system design.
 - `OLED_DRIVER.md`: driver status, geometry, and hardware notes.
 
