@@ -1,38 +1,32 @@
 with Ada.Real_Time;         use Ada.Real_Time;
-with DS3231_Driver;
-with HAL;
 with RP.Device;
 with RP.GPIO;               use RP.GPIO;
-with RP2040_I2C1_Bus;
 with RP2040_SX1231_Bus;
 with SX1231_Codec;
 with SX1231_Driver;
-with USB;
-with USB.Device;
-with USB.Device.Serial;
+with SX1231_Net;            use SX1231_Net;
+with SX1231_Net.SX1231_Link; use SX1231_Net.SX1231_Link;
 
---  4 Hz sequenced beacon. Payload: "S=<seq>,T=<uptime_s>".
---  One TXSTAT line every 5 s; no per-packet serial output.
+--  Headless 4 Hz sequenced net beacon for the Feather RP2040.
+--  The node runs from any USB wall-wart supply with no host: there is no
+--  USB stack, no enumeration, no serial settle loop, and no fatal path.
+--  Boot and radio faults are retried from the main loop forever.
 procedure Radio_Tx is
    use type SX1231_Driver.Status_Code;
-   use type USB.Device.Init_Result;
+   use type SX1231_Net.Submit_Status;
+   use type SX1231_Net.Delivery_Status;
+   use type SX1231_Net.Link_Event;
 
    type Seq_Number is mod 65536;
    subtype Accum is Long_Long_Integer;
 
    LED : GPIO_Point := (Pin => 13);
 
-   USB_Stack   : USB.Device.USB_Device_Stack (Max_Classes => 1);
-   Serial_Port : aliased USB.Device.Serial.Default_Serial_Class
-     (TX_Buffer_Size => 256,
-      RX_Buffer_Size => 256);
-
-   I2C_Bus : aliased RP2040_I2C1_Bus.I2C1_Bus
-     (RP.Device.I2CM_1'Access);
    Radio_Bus : RP2040_SX1231_Bus.RP2040_Bus
      (RP.Device.SPI_1'Access);
+   Adp : Adapter;
+   Net : Link;
 
-   Radio : SX1231_Driver.Radio;
    Config : constant SX1231_Driver.Radio_Config :=
      (Frequency_Hz      => 915_000_000,
       Node_Addr         => 16#02#,
@@ -44,22 +38,36 @@ procedure Radio_Tx is
       AES_Enabled       => False,
       AES_Key           => [others => 0]);
 
-   RTC_St        : DS3231_Driver.IO_Status := DS3231_Driver.Ok;
-   OSF_Tripped   : Boolean := False;
-   Radio_Init_St : SX1231_Driver.Status_Code := SX1231_Driver.Ok;
-   Tx_St         : SX1231_Driver.Status_Code := SX1231_Driver.Ok;
-   USB_Ready      : Boolean := False;
-   Serial_Enabled : Boolean := False;
+   Net_Cfg : constant Net_Config :=
+     (Node_Addr      => 16#02#,
+      Broadcast_Addr => 16#FF#,
+      Ack_Window_Ms  => 30,
+      Max_Attempts   => 3,
+      Retry_Gap_Ms   => 5);
+
+   Init_St      : SX1231_Driver.Status_Code := SX1231_Driver.Ok;
+   Submit_St    : Submit_Status := Submitted;
+   Ev           : Link_Event := Nothing;
+   Radio_Ready  : Boolean := False;
+   Recovering   : Boolean := False;
+   In_Flight    : Boolean := False;
 
    Start_Time : constant Time := Clock;
-   Next_Tx    : Time := Clock + Milliseconds (250);
-   Next_Stat  : Time := Clock + Seconds (5);
-   Seq        : Seq_Number := 1;
-   Last_Seq   : Seq_Number := 0;
-   Tx_Total   : Accum := 0;
-   Err_Total  : Accum := 0;
+   Tick_Period : constant Time_Span := Milliseconds (2);
+   Next_Tick   : Time := Clock;
+   Next_Tx     : Time := Clock + Milliseconds (250);
+   Next_Init   : Time := Clock;
+   Next_Blink  : Time := Clock;
 
-   CRLF : constant String := ASCII.CR & ASCII.LF;
+   Seq : Seq_Number := 1;
+
+   --  64-bit lifetime counters. There is no console on a headless beacon;
+   --  the counters remain in RAM for debugger inspection.
+   Count_Delivered    : Accum := 0;
+   Count_No_Ack       : Accum := 0;
+   Count_Channel_Busy : Accum := 0;
+   Count_Radio_Err    : Accum := 0;
+   Skipped            : Accum := 0;
 
    function Trim_LL (V : Accum) return String is
       Img : constant String := Accum'Image (V);
@@ -71,123 +79,110 @@ procedure Radio_Tx is
       end if;
    end Trim_LL;
 
-   function Uptime_Ms return Accum is
-   begin
-      return Accum (To_Duration (Clock - Start_Time) * 1000.0);
-   end Uptime_Ms;
-
    function Uptime_S return Accum is
    begin
       return Accum (To_Duration (Clock - Start_Time));
    end Uptime_S;
 
-   procedure Send (S : String) is
-      Len : HAL.UInt32;
-   begin
-      Serial_Port.Write (RP.Device.UDC, S, Len);
-   end Send;
-
 begin
    LED.Configure (Output);
 
-   --  Allow the 3.3V rail and the DS3231 to settle before I2C traffic.
+   --  Let the 3.3 V rail settle before first SPI traffic.
    delay until Clock + Milliseconds (100);
-   RP2040_I2C1_Bus.Configure_Bus (I2C_Bus, 400_000);
-   DS3231_Driver.Init (I2C_Bus, OSF_Tripped, RTC_St);
-
-   if not USB.Device.Register_Class
-     (This  => USB_Stack,
-      Class => Serial_Port'Unchecked_Access)
-   then
-      loop
-         LED.Toggle;
-         delay until Clock + Milliseconds (100);
-      end loop;
-   end if;
-
-   USB_Ready := USB_Stack.Initialize
-     (Controller      => RP.Device.UDC'Access,
-      Manufacturer    => USB.To_USB_String ("Fountain"),
-      Product         => USB.To_USB_String ("Feather RP2040 Radio TX"),
-      Serial_Number   => USB.To_USB_String ("0001"),
-      Max_Packet_Size => 64) = USB.Device.Ok;
-
-   --  Start USB early so /dev/ttyACM0 enumerates cleanly.  Keep polling for
-   --  one second before any serial write: the host debounces connect for
-   --  about 100 ms and then resets the port, which clears endpoint buffers.
-   --  Writing before that can leave the serial class TX_In_Progress stuck.
-   --  Also do not use List_Ctrl_State.DTE_Is_Present: the class leaves that
-   --  state uninitialized until the host sends its first control request.
-   if USB_Ready then
-      USB_Stack.Start;
-      for Settle in 1 .. 500 loop
-         USB_Stack.Poll;
-         delay until Clock + Milliseconds (2);
-      end loop;
-      Serial_Enabled := True;
-   end if;
-
-   --  Initialize SPI1 and the RFM69HCW transceiver.
    RP2040_SX1231_Bus.Configure_Bus (Radio_Bus);
-   SX1231_Driver.Initialize (Radio, Radio_Bus, Config, Radio_Init_St);
+   Attach (Adp, Radio_Bus);
+   Initialize (Adp, Config, Init_St);
+   Configure (Net, Net_Cfg);
 
-   if Serial_Enabled then
-      Send ("BOOT | Role=TX | RTC=" & RTC_St'Image
-            & " | RFM69 Status=" & Radio_Init_St'Image & CRLF);
+   if Init_St = SX1231_Driver.Ok then
+      Radio_Ready := True;
+      Next_Tx := Clock + Milliseconds (250);
+   else
+      Next_Init := Clock + Seconds (1);
+      Next_Blink := Clock;
    end if;
 
-   Next_Tx := Clock + Milliseconds (250);
-   Next_Stat := Clock + Seconds (5);
+   Next_Tick := Clock + Tick_Period;
 
    loop
-      USB_Stack.Poll;
+      if Radio_Ready then
+         --  Service the link on every 2 ms tick.
+         Service (Net, Adp, Ev);
 
-      if Clock >= Next_Tx then
-         Next_Tx := Next_Tx + Milliseconds (250);
-         declare
-            Text : constant String :=
-              "S=" & Trim_LL (Accum (Seq)) & ",T=" & Trim_LL (Uptime_S);
-            Buf : SX1231_Codec.Byte_Array (1 .. 32) := [others => 0];
-            N   : constant Natural :=
-              Natural'Min (Text'Length, Buf'Length);
-         begin
-            for I in 1 .. N loop
-               Buf (I) := SX1231_Codec.U8
-                 (Character'Pos (Text (Text'First + I - 1)));
-            end loop;
-            SX1231_Driver.Transmit
-              (Radio, Radio_Bus, 16#01#, Buf (1 .. N), Tx_St);
-            Tx_Total := Tx_Total + 1;
-            Last_Seq := Seq;
-            if Tx_St /= SX1231_Driver.Ok then
-               Err_Total := Err_Total + 1;
+         if Ev = Send_Completed then
+            In_Flight := False;
+            case Send_Result (Net) is
+               when SX1231_Net.Delivered =>
+                  Count_Delivered := Count_Delivered + 1;
+               when SX1231_Net.No_Ack =>
+                  Count_No_Ack := Count_No_Ack + 1;
+               when SX1231_Net.Channel_Busy =>
+                  Count_Channel_Busy := Count_Channel_Busy + 1;
+               when SX1231_Net.Err_Radio =>
+                  Count_Radio_Err := Count_Radio_Err + 1;
+               when SX1231_Net.Pending =>
+                  null;
+            end case;
+         end if;
+
+         if Send_Result (Net) = SX1231_Net.Err_Radio then
+            --  Enter fault recovery: fast blink, retry Initialize every 1 s.
+            Radio_Ready := False;
+            Recovering := True;
+            In_Flight := False;
+            Next_Init := Clock;
+            Next_Blink := Clock;
+         elsif Clock >= Next_Tx then
+            Next_Tx := Next_Tx + Milliseconds (250);
+            if not In_Flight then
+               declare
+                  Text : constant String :=
+                    "S=" & Trim_LL (Accum (Seq))
+                    & ",T=" & Trim_LL (Uptime_S);
+                  Buf : SX1231_Codec.Byte_Array (1 .. 32) := [others => 0];
+                  N   : constant Natural :=
+                    Natural'Min (Text'Length, Buf'Length);
+               begin
+                  for I in 1 .. N loop
+                     Buf (I) := SX1231_Codec.U8
+                       (Character'Pos (Text (Text'First + I - 1)));
+                  end loop;
+                  Start_Send (Net, 16#01#, Buf (1 .. N), Submit_St);
+                  if Submit_St = SX1231_Net.Submitted then
+                     In_Flight := True;
+                     Seq := Seq + 1;
+                     LED.Toggle;
+                  elsif Submit_St = SX1231_Net.Err_Busy then
+                     Skipped := Skipped + 1;
+                  end if;
+               end;
             end if;
-            Seq := Seq + 1;
-         end;
-         LED.Toggle;
-      end if;
-
-      if Clock >= Next_Stat then
-         Next_Stat := Next_Stat + Seconds (5);
-         if Serial_Enabled then
-            Send ("TXSTAT," & Trim_LL (Uptime_Ms) & ","
-                  & Trim_LL (Tx_Total) & ","
-                  & Trim_LL (Accum (Last_Seq)) & ","
-                  & Trim_LL (Err_Total) & CRLF);
          end if;
       end if;
 
-      --  Sleep until the next TX tick, but poll USB at least every 10 ms.
-      declare
-         Poll_Wake : constant Time := Clock + Milliseconds (10);
-      begin
-         if Next_Tx < Poll_Wake then
-            if Next_Tx > Clock then
-               delay until Next_Tx;
-            end if;
-         else
-            delay until Poll_Wake;
+      if not Radio_Ready then
+         --  Boot retry or fault recovery: rapid blink, retry every 1 s.
+         if Clock >= Next_Blink then
+            Next_Blink := Next_Blink + Milliseconds (100);
+            LED.Toggle;
          end if;
-      end;
+
+         if Clock >= Next_Init then
+            Next_Init := Next_Init + Seconds (1);
+            Initialize (Adp, Config, Init_St);
+            if Init_St = SX1231_Driver.Ok then
+               if Recovering then
+                  Reinitialize (Net);
+                  Recovering := False;
+               end if;
+               In_Flight := False;
+               Radio_Ready := True;
+               Next_Tx := Clock + Milliseconds (250);
+            end if;
+         end if;
+      end if;
+
+      delay until Next_Tick;
+      Next_Tick := Next_Tick + Tick_Period;
    end loop;
 end Radio_Tx;
