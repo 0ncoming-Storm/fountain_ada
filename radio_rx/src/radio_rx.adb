@@ -70,9 +70,6 @@ procedure Radio_Rx is
 
    Radio_Ok       : Boolean := False;
    USB_Ready      : Boolean := False;
-   Has_Message    : Boolean := False;
-   Last_Message   : String (1 .. 19) := [others => ' '];
-   Last_Len       : Natural := 0;
    Last_Rssi_dBm  : Integer := -127;
    Last_Tx_Uptime : Accum := 0;
    Src            : SX1231_Codec.U8 := 0;
@@ -85,7 +82,6 @@ procedure Radio_Rx is
    OLED_St        : SH1107_Driver.Write_Status := SH1107_Driver.Ok;
    Flush_St       : SH1107_Driver.Write_Status := SH1107_Driver.Ok;
    OLED_Ready     : Boolean := False;
-   Step_Text      : String (1 .. 13) := [others => ' '];
    Prev_A, Prev_B, Prev_C : Boolean := False;
    Serial_Enabled : Boolean := False;
 
@@ -137,12 +133,6 @@ procedure Radio_Rx is
    begin
       return Accum (To_Duration (Clock - Start_Time) * 1000.0);
    end Uptime_Ms;
-
-   procedure Set_Step (S : String) is
-   begin
-      Step_Text := [others => ' '];
-      Step_Text (1 .. S'Length) := S;
-   end Set_Step;
 
    procedure Send (S : String) is
       Len : HAL.UInt32;
@@ -341,12 +331,24 @@ procedure Radio_Rx is
       end loop;
    end Draw_Big_Text;
 
+   --  Right-align a delivery string in the fixed 6-glyph field.
+   function Fixed_Delivery (S : String) return String is
+      R : String (1 .. 6) := [others => ' '];
+   begin
+      if S'Length >= 6 then
+         return S (S'Last - 5 .. S'Last);
+      end if;
+      R (7 - S'Length .. 6) := S;
+      return R;
+   end Fixed_Delivery;
+
    --  Integer per-myriad delivery percentage: rx / (rx + lost) * 10000.
-   --  Shows --.-% until 10 frames have been received.
+   --  Shows --.-% until 10 frames have been received. Always 6 glyphs,
+   --  blank-padded on the left so the readout never shifts sideways.
    function Delivery_Text return String is
    begin
       if Rx_Total < 10 then
-         return "--.-%";
+         return Fixed_Delivery ("--.-%");
       else
          declare
             Total     : constant Accum := Rx_Total + Lost_Total;
@@ -359,7 +361,8 @@ procedure Radio_Rx is
             end if;
             Whole := Permyriad / 100;
             Tenth := (Permyriad / 10) mod 10;
-            return Trim_LL (Whole) & "." & Trim_LL (Tenth) & "%";
+            return Fixed_Delivery
+              (Trim_LL (Whole) & "." & Trim_LL (Tenth) & "%");
          end;
       end if;
    end Delivery_Text;
@@ -421,17 +424,17 @@ procedure Radio_Rx is
         (if not Radio_Ok then "ERR"
          elsif Clock - Last_Fetch_Time > Milliseconds (3000) then "NO LINK"
          else "OK");
-      Right_X : constant Integer := Delivery'Length * 10;
+      Counter_X : constant Integer := 66;
       Rx_Line : constant String :=
         "RX " & Trim_LL (Rx_Total);
       Lost_Line : constant String :=
         "LOST " & Trim_LL (Lost_Total);
       Seq_Line : constant String :=
         "SEQ " & Trim_LL (Accum (Last_Seq))
-        & " TX T+" & Trim_LL (Last_Tx_Uptime) & "s";
+        & "  DUP " & Trim_LL (Dup_Total);
       Count_Line : constant String :=
-        "DUP " & Trim_LL (Dup_Total)
-        & " NETDUP " & Trim_LL (Net_Dup_Total);
+        "TX+" & Trim_LL (Last_Tx_Uptime) & "s"
+        & "  NETDUP " & Trim_LL (Net_Dup_Total);
       Rssi_Line : constant String := Rssi_Text;
    begin
       if Was_Flipped then
@@ -447,22 +450,15 @@ procedure Radio_Rx is
         (SH1107_Codec.Width - 6 * Status_Text'Length, 0,
          Status_Text, Invert => True);
 
-      --  Big delivery percentage and the RX/LOST counters beside it.
-      Draw_Big_Text (0, 8, Delivery);
-      Gfx.Draw_String (Right_X, 8, Rx_Line, Invert => False);
-      Gfx.Draw_String (Right_X, 15, Lost_Line, Invert => False);
+      --  Big delivery percentage in a fixed 6-glyph field, counters in
+      --  a fixed column at x=66.
+      Draw_Big_Text (0, 9, Delivery);
+      Gfx.Draw_String (Counter_X, 9, Rx_Line, Invert => False);
+      Gfx.Draw_String (Counter_X, 17, Lost_Line, Invert => False);
 
-      Gfx.Draw_String (0, 23, Seq_Line, Invert => False);
-      Gfx.Draw_String (0, 30, Count_Line, Invert => False);
-
-      if Has_Message and then Last_Len > 0 then
-         Gfx.Draw_String (0, 37, Last_Message (1 .. Last_Len),
-                          Invert => False);
-      else
-         Gfx.Draw_String (0, 37, Step_Text, Invert => False);
-      end if;
-
-      Gfx.Draw_String (0, 44, Rssi_Line, Invert => False);
+      Gfx.Draw_String (0, 25, Seq_Line, Invert => False);
+      Gfx.Draw_String (0, 33, Count_Line, Invert => False);
+      Gfx.Draw_String (0, 41, Rssi_Line, Invert => False);
       Draw_Rssi_Graph;
       Gfx.Draw_String (0, 57, "A:RST B:FLIP C:BLK", Invert => False);
 
@@ -504,7 +500,6 @@ begin
    delay until Clock + Milliseconds (100);
    RP2040_I2C1_Bus.Configure_Bus (I2C_Bus, 400_000);
    SH1107_Driver.Init (Display, I2C_Bus, OLED_St);
-   Set_Step ("STEP 0: OLED");
    Refresh_Display;
    OLED_Ready := (OLED_St = SH1107_Driver.Ok);
 
@@ -521,7 +516,6 @@ begin
    end if;
 
    --  Step 1: SPI1 bus setup.
-   Set_Step ("STEP 1: SPI");
    Refresh_Display;
    Log ("STEP 1: SPI");
    USB_Stack.Poll;
@@ -530,7 +524,6 @@ begin
    USB_Stack.Poll;
 
    --  Step 2: RFM69HCW initialization through the sx1231_net adapter.
-   Set_Step ("STEP 2: RADIO");
    Refresh_Display;
    Log ("STEP 2: RADIO");
    USB_Stack.Poll;
@@ -538,7 +531,6 @@ begin
    Initialize (Adp, Config, Radio_Init_St);
    Configure (Net, Net_Cfg);
    Radio_Ok := Radio_Init_St = SX1231_Driver.Ok;
-   Set_Step ("INIT DONE");
    Refresh_Display;
    Log ("Status=" & (if Radio_Ok then "OK" else "ERR"));
    USB_Stack.Poll;
@@ -610,20 +602,12 @@ begin
             Rssi_Count := Rssi_Count + 1;
 
             declare
-               N   : constant Natural :=
-                 Natural'Min (Natural (Net_Len), 19);
                NP  : constant Natural := Natural (Net_Len);
                Rec : String (1 .. 64) := [others => ' '];
             begin
-               Last_Message := [others => ' '];
                for I in 1 .. NP loop
                   Rec (I) := Character'Val (Natural (Net_Payload (I)));
                end loop;
-               for I in 1 .. N loop
-                  Last_Message (I) := Rec (I);
-               end loop;
-               Last_Len := N;
-               Has_Message := True;
 
                if NP > 0 then
                   declare
@@ -727,9 +711,6 @@ begin
                Rssi_History := [others => -127];
                History_Index := 0;
                History_Count := 0;
-               Has_Message := False;
-               Last_Len := 0;
-               Last_Message := [others => ' '];
                Display_Dirty := True;
             end if;
 
