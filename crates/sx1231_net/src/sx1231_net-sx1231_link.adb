@@ -108,11 +108,12 @@ package body SX1231_Net.SX1231_Link is
    end Send_Frame;
 
    overriding procedure Recv_Frame
-     (L     : in out Adapter;
-      Dest  : out U8;
-      Frame : out Frame_Buffer;
-      Len   : out Natural;
-      St    : out Rx_Result)
+     (L        : in out Adapter;
+      Dest     : out U8;
+      Frame    : out Frame_Buffer;
+      Len      : out Natural;
+      Rssi_dBm : out Integer;
+      St       : out Rx_Result)
    is
       D    : U8 := 0;
       P    : FIFO_Buffer := [others => 0];
@@ -123,6 +124,7 @@ package body SX1231_Net.SX1231_Link is
       Dest := 0;
       Frame := [others => 0];
       Len := 0;
+      Rssi_dBm := -127;
       St := Rx_Empty;
 
       if L.Bus_Addr = System.Null_Address then
@@ -141,6 +143,7 @@ package body SX1231_Net.SX1231_Link is
       if Stat = Status_Code'(Ok) then
          Dest := D;
          Len := Natural (PL);
+         Rssi_dBm := SX1231_Driver.Last_RSSI_dBm (L.Radio);
          for K in 1 .. Natural (PL) loop
             pragma Loop_Invariant
               (for all J in 1 .. K - 1 => Frame (J) = P (J));

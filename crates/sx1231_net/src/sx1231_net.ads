@@ -81,12 +81,17 @@ package SX1231_Net is
       St    : out Tx_Result) is abstract
    with Global => null;
 
+   --  Rssi_dBm is the dBm estimate for the returned frame. The value
+   --  -127 means none/unknown and matches the driver's Last_RSSI
+   --  initial value. On Rx_Empty or Rx_Fault the implementation must
+   --  set Rssi_dBm to -127.
    procedure Recv_Frame
-     (L     : in out Link_Radio;
-      Dest  : out U8;
-      Frame : out Frame_Buffer;
-      Len   : out Natural;
-      St    : out Rx_Result) is abstract
+     (L        : in out Link_Radio;
+      Dest     : out U8;
+      Frame    : out Frame_Buffer;
+      Len      : out Natural;
+      Rssi_dBm : out Integer;
+      St       : out Rx_Result) is abstract
    with Global => null;
 
    function Now_Ms (L : Link_Radio) return U64 is abstract
@@ -157,16 +162,26 @@ package SX1231_Net is
         Global => null;
 
    --  Dequeue the oldest buffered DATA frame, or return No_Data with
-   --  zeroed outputs when the receive ring is empty.
+   --  zeroed outputs when the receive ring is empty. Rssi_dBm is the
+   --  slot's stored dBm estimate on Fetched and -127 on No_Data.
    procedure Get_Received
-     (L       : in out Link;
-      Src     : out U8;
-      Payload : out Net_Buffer;
-      Len     : out Net_Length;
-      St      : out Fetch_Status)
+     (L        : in out Link;
+      Src      : out U8;
+      Payload  : out Net_Buffer;
+      Len      : out Net_Length;
+      Rssi_dBm : out Integer;
+      St       : out Fetch_Status)
    with Pre'Class => Link_Invariant (L),
         Global => null,
-        Post => Link_Invariant (L);
+        Post =>
+          Link_Invariant (L)
+          and then
+            (if St = No_Data then
+                Src = 0
+                and then Len = 0
+                and then Rssi_dBm = -127
+                and then
+                  (for all I in Net_Buffer'Range => Payload (I) = 0));
 
    --  Clear a radio fault so sends can be accepted again. Dedupe
    --  history and any unread received frames are preserved.
@@ -205,10 +220,11 @@ private
          when 4 => 0);
 
    type Rx_Slot is record
-      Valid   : Boolean := False;
-      Src     : U8 := 0;
-      Len     : Net_Length := 0;
-      Payload : Net_Buffer := [others => 0];
+      Valid    : Boolean := False;
+      Src      : U8 := 0;
+      Len      : Net_Length := 0;
+      Rssi_dBm : Integer := -127;
+      Payload  : Net_Buffer := [others => 0];
    end record;
 
    type Rx_Slot_Array is array (Rx_Slot_Index) of Rx_Slot;
@@ -237,7 +253,7 @@ private
       Rx_Count         : Natural range 0 .. Max_Rx_Buffered := 0;
       Rx_Slots         : Rx_Slot_Array :=
         [others => (Valid => False, Src => 0, Len => 0,
-                    Payload => [others => 0])];
+                    Rssi_dBm => -127, Payload => [others => 0])];
       Data_Pending     : Boolean := False;
       Dup_Pending      : Boolean := False;
       Complete_Pending : Boolean := False;

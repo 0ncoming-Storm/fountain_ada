@@ -46,11 +46,12 @@ package SX1231_Net.SX1231_Link is
    with Global => null;
 
    overriding procedure Recv_Frame
-     (L     : in out Adapter;
-      Dest  : out U8;
-      Frame : out Frame_Buffer;
-      Len   : out Natural;
-      St    : out Rx_Result)
+     (L        : in out Adapter;
+      Dest     : out U8;
+      Frame    : out Frame_Buffer;
+      Len      : out Natural;
+      Rssi_dBm : out Integer;
+      St       : out Rx_Result)
    with Global => null;
 
    overriding function Now_Ms (L : Adapter) return U64

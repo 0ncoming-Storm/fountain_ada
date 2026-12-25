@@ -75,7 +75,7 @@ package body SX1231_Net is
       L.Rx_Count := 0;
       L.Rx_Slots :=
         [others => (Valid => False, Src => 0, Len => 0,
-                    Payload => [others => 0])];
+                    Rssi_dBm => -127, Payload => [others => 0])];
       L.Data_Pending := False;
       L.Dup_Pending := False;
       L.Complete_Pending := False;
@@ -207,34 +207,45 @@ package body SX1231_Net is
    end Decode_Incoming;
 
    procedure Append_Rx
-     (L       : in out Link;
-      Src     : U8;
-      Len     : Net_Length;
-      Payload : Net_Buffer)
+     (L        : in out Link;
+      Src      : U8;
+      Len      : Net_Length;
+      Payload  : Net_Buffer;
+      Rssi_dBm : Integer)
    with Pre => Link_Invariant (L)
      and then L.Rx_Count < Max_Rx_Buffered,
-        Post => Link_Invariant (L)
+        Post =>
+          Link_Invariant (L)
+          and then L.Rx_Slots (L.Rx_Head).Rssi_dBm
+                     = (if L.Rx_Count = 1
+                        then Rssi_dBm
+                        else L.Rx_Slots (L.Rx_Head).Rssi_dBm)
    is
       Idx : constant Rx_Slot_Index := L.Rx_Tail;
    begin
       L.Rx_Slots (Idx) :=
-        (Valid => True, Src => Src, Len => Len, Payload => Payload);
+        (Valid => True, Src => Src, Len => Len,
+         Rssi_dBm => Rssi_dBm, Payload => Payload);
       L.Rx_Count := L.Rx_Count + 1;
       L.Rx_Tail := Next_Rx_Slot (L.Rx_Tail);
    end Append_Rx;
 
    procedure Dequeue_Rx
-     (L       : in out Link;
-      Src     : out U8;
-      Payload : out Net_Buffer;
-      Len     : out Net_Length)
+     (L        : in out Link;
+      Src      : out U8;
+      Payload  : out Net_Buffer;
+      Len      : out Net_Length;
+      Rssi_dBm : out Integer)
    with Pre => Link_Invariant (L) and then L.Rx_Count > 0,
-        Post => Link_Invariant (L)
+        Post =>
+          Link_Invariant (L)
+          and then L.Rx_Count = L.Rx_Count'Old - 1
    is
       Idx : constant Rx_Slot_Index := L.Rx_Head;
    begin
       Src := L.Rx_Slots (Idx).Src;
       Len := L.Rx_Slots (Idx).Len;
+      Rssi_dBm := L.Rx_Slots (Idx).Rssi_dBm;
       Payload := [others => 0];
       for K in 1 .. L.Rx_Slots (Idx).Len loop
          pragma Loop_Invariant
@@ -244,7 +255,8 @@ package body SX1231_Net is
          Payload (K) := L.Rx_Slots (Idx).Payload (K);
       end loop;
       L.Rx_Slots (Idx) :=
-        (Valid => False, Src => 0, Len => 0, Payload => [others => 0]);
+        (Valid => False, Src => 0, Len => 0,
+         Rssi_dBm => -127, Payload => [others => 0]);
       L.Rx_Count := L.Rx_Count - 1;
       L.Rx_Head := Next_Rx_Slot (L.Rx_Head);
    end Dequeue_Rx;
@@ -261,6 +273,7 @@ package body SX1231_Net is
       Tx_St        : Tx_Result := Tx_Error;
       Dest         : U8 := 0;
       Rx_Len       : Natural := 0;
+      Rx_Rssi      : Integer := -127;
       Rx_St        : Rx_Result := Rx_Empty;
       Kind         : Frame_Codec.Frame_Kind := Frame_Codec.Data_Frame;
       Src          : U8 := 0;
@@ -301,7 +314,8 @@ package body SX1231_Net is
             pragma Loop_Variant
               (Decreases => Max_Drain_Per_Service - Drain + 1);
             exit when L.Faulted or else Received_New;
-            Radio.Recv_Frame (Dest, Frame, Rx_Len, Rx_St);
+            Rx_Rssi := -127;
+            Radio.Recv_Frame (Dest, Frame, Rx_Len, Rx_Rssi, Rx_St);
             if Rx_St = Rx_Fault then
                Enter_Fault (L);
                exit;
@@ -330,7 +344,8 @@ package body SX1231_Net is
                            end if;
                         elsif L.Rx_Count < Max_Rx_Buffered then
                            Dedupe.Record_Peer (L.Peers, Src, Seq);
-                           Append_Rx (L, Src, Payload_Len, Payload);
+                           Append_Rx
+                             (L, Src, Payload_Len, Payload, Rx_Rssi);
                            L.Data_Pending := True;
                            Received_New := True;
                            if Dest /= L.Cfg.Broadcast_Addr then
@@ -449,18 +464,20 @@ package body SX1231_Net is
      (L.Result);
 
    procedure Get_Received
-     (L       : in out Link;
-      Src     : out U8;
-      Payload : out Net_Buffer;
-      Len     : out Net_Length;
-      St      : out Fetch_Status)
+     (L        : in out Link;
+      Src      : out U8;
+      Payload  : out Net_Buffer;
+      Len      : out Net_Length;
+      Rssi_dBm : out Integer;
+      St       : out Fetch_Status)
    is
    begin
       Src := 0;
       Payload := [others => 0];
       Len := 0;
+      Rssi_dBm := -127;
       if L.Rx_Count > 0 then
-         Dequeue_Rx (L, Src, Payload, Len);
+         Dequeue_Rx (L, Src, Payload, Len, Rssi_dBm);
          St := Fetched;
       else
          St := No_Data;

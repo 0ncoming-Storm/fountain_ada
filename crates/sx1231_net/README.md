@@ -65,7 +65,12 @@ only a 3-byte ACK header is accepted.
 - `Service` drains up to `Max_Drain_Per_Service = 8` incoming frames per call,
   stopping early on an empty receive, a fault, or the first new DATA payload.
   A frame is accepted only when `Recv_Frame` returns `Rx_Frame` and the codec
-  accepts the header; malformed frames are ignored.
+  accepts the header; malformed frames are ignored. `Recv_Frame` also returns
+  `Rssi_dBm : out Integer`, the dBm estimate for that frame; `-127` means
+  none/unknown and matches the driver's `Last_RSSI` initial value. The
+  implementation must set `-127` on `Rx_Empty` and `Rx_Fault`. The value is
+  stored in the receive-ring slot with its payload, so a fetched frame keeps
+  the RSSI of its own reception even when later frames arrive.
 - The receive path holds a 4-slot FIFO ring (`Max_Rx_Buffered = 4`, with
   head, tail, and count state covered by `Link_Invariant`). DATA for
   `Node_Addr` or `Broadcast_Addr` is checked against the dedupe table without
@@ -84,7 +89,9 @@ only a 3-byte ACK header is accepted.
   256) is a duplicate. The table holds `Max_Peers = 8` peers; a new peer when
   full evicts the deterministic round-robin slot `Next_Evict`.
 - `Get_Received` dequeues the oldest stored frame and returns `Fetched` once
-  per stored frame, or `No_Data` with zeroed outputs when the ring is empty.
+  per stored frame, with the slot's `Rssi_dBm`; or `No_Data` with zeroed
+  `Src`/`Payload`/`Len` and `Rssi_dBm = -127` when the ring is empty. Its
+  postcondition requires `Rssi_dBm = -127` on `No_Data`.
 - Event priority within one `Service` call is `Data_Received`, then
   `Duplicate_Dropped`, then `Send_Completed`, then `Nothing`.
 
@@ -106,8 +113,9 @@ only a 3-byte ACK header is accepted.
 - In `SX1231_Link`, `Initialize` returns `Err_SPI_Fault` if no bus was
   attached with `Attach`; `Send_Frame` returns `Tx_Fault` for a fault or an
   `Unknown` radio mode, and `Recv_Frame` returns `Rx_Fault` for a fault, an
-  `Unknown` mode, or a radio left in TX mode. `Now_Ms` returns 0 before
-  attachment.
+  `Unknown` mode, or a radio left in TX mode. After a successful driver
+  `Receive`, `Recv_Frame` sets `Rssi_dBm := SX1231_Driver.Last_RSSI_dBm
+  (L.Radio)`; otherwise it sets `-127`. `Now_Ms` returns 0 before attachment.
 
 ## Usage
 
@@ -130,6 +138,7 @@ procedure Example is
    Src     : U8;
    Data    : Net_Buffer;
    Len     : Net_Length;
+   Rssi    : Integer;
    Fetch   : Fetch_Status;
    Payload : constant Byte_Array (1 .. 5) := [1, 2, 3, 4, 5];
 begin
@@ -146,7 +155,7 @@ begin
       end loop;
    end if;
 
-   Get_Received (L, Src, Data, Len, Fetch);
+   Get_Received (L, Src, Data, Len, Rssi, Fetch);
    if Fetch = Fetched then
       null;  --  Data (1 .. Len) from Src
    end if;
@@ -165,7 +174,8 @@ These choices were needed to keep the engine SPARK-provable and to match the
 - `Link_Radio.Send_Frame` takes `Dest : U8` in addition to `Frame` and `St`,
   because the SX1231 radio destination is separate from the net header `Src`.
 - `Link_Radio.Recv_Frame` returns `Dest : out U8` so `Service` can filter by
-  `Node_Addr` or `Broadcast_Addr`.
+  `Node_Addr` or `Broadcast_Addr`, and `Rssi_dBm : out Integer` so each
+  received frame carries its dBm estimate (`-127` = none/unknown).
 - `Service` takes `Radio : in out Link_Radio'Class` as a parameter; SPARK
   cannot store an interface object inside the proved `Link` record.
 - Radio results are split into `Tx_Result = (Tx_Sent, Tx_Channel_Busy,
@@ -174,8 +184,8 @@ These choices were needed to keep the engine SPARK-provable and to match the
   and `16#FF#`.
 - `Start_Send` takes `Dest` and `Payload` and returns
   `Submit_Status = (Submitted, Err_Busy, Err_Too_Long, Err_Radio_Fault)`.
-- `Get_Received` returns `Fetch_Status = (Fetched, No_Data)` and zeroes the
-  outputs on `No_Data`.
+- `Get_Received` returns `Rssi_dBm` and `Fetch_Status = (Fetched, No_Data)`
+  and zeroes the outputs on `No_Data` (including `Rssi_dBm = -127`).
 
 ## Adapter proof notes
 
@@ -207,12 +217,12 @@ GNATprove level 2 and a 30 s timeout.
 
 | Package | SPARK mode | Proved checks | Unproved | Notes |
 | --- | --- | --- | --- | --- |
-| `SX1231_Net` | On | 100 | 0 | Sender/receiver state machine, 4-slot receive ring invariant, `Outstanding_Sends <= 1`, fault/reinitialize contracts. |
+| `SX1231_Net` | On | 102 | 0 | Sender/receiver state machine, 4-slot receive ring invariant, per-slot RSSI, `Outstanding_Sends <= 1`, fault/reinitialize contracts. |
 | `SX1231_Net.Frame_Codec` | On | 70 | 0 | Exact encode/decode success characterizations; ACK with payload rejected. |
 | `SX1231_Net.Dedupe` | On | 40 | 0 | Peer table invariant, separate query/record operations, duplicate preservation, new-frame recording. |
-| `SX1231_Net.SX1231_Link` | On | 30 | 0 | Status mapping, loop bounds, membership in `Link_Radio`. |
+| `SX1231_Net.SX1231_Link` | On | 31 | 0 | Status mapping, loop bounds, membership in `Link_Radio`, RSSI forwarding. |
 | `Conv_Pkg` and `Glue` | Off | 0 | 0 | Documented TCB glue for bus address conversion and driver calls. |
-| Crate total | On | 240 | 0 | Sum of the four package rows; the canonical run with the `sx1231` dependency proves 539 checks, 0 unproved. |
+| Crate total | On | 243 | 0 | Sum of the four package rows; the canonical run with the `sx1231` dependency proves 542 checks, 0 unproved. |
 
 Counting method: each row counts every passed check reported per unit (flow
 checks plus proof checks); the crate total is the sum of its package rows.

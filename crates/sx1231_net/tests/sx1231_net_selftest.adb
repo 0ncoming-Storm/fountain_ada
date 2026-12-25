@@ -265,9 +265,10 @@ procedure SX1231_Net_Selftest is
    Max_Wire : constant := 64;
 
    type Wire_Frame is record
-      Dest : U8 := 0;
-      Buf  : Frame_Buffer := [others => 0];
-      Len  : Natural := 0;
+      Dest     : U8 := 0;
+      Buf      : Frame_Buffer := [others => 0];
+      Len      : Natural := 0;
+      Rssi_dBm : Integer := -60;
    end record;
 
    type Wire_Array is array (1 .. Max_Wire) of Wire_Frame;
@@ -275,7 +276,8 @@ procedure SX1231_Net_Selftest is
    type Medium_Type is record
       Clock         : U64 := 0;
       Queue         : Wire_Array :=
-        [others => (Dest => 0, Buf => [others => 0], Len => 0)];
+        [others => (Dest => 0, Buf => [others => 0], Len => 0,
+                    Rssi_dBm => -60)];
       Queue_Count   : Natural := 0;
       Data_Attempts : Natural := 0;
       Data_On_Air   : Natural := 0;
@@ -304,11 +306,12 @@ procedure SX1231_Net_Selftest is
       St    : out Tx_Result);
 
    overriding procedure Recv_Frame
-     (L     : in out Fake_Radio;
-      Dest  : out U8;
-      Frame : out Frame_Buffer;
-      Len   : out Natural;
-      St    : out Rx_Result);
+     (L        : in out Fake_Radio;
+      Dest     : out U8;
+      Frame    : out Frame_Buffer;
+      Len      : out Natural;
+      Rssi_dBm : out Integer;
+      St       : out Rx_Result);
 
    overriding function Now_Ms (L : Fake_Radio) return U64;
 
@@ -326,10 +329,11 @@ procedure SX1231_Net_Selftest is
    end Reset_Medium;
 
    procedure Enqueue
-     (M     : in out Medium_Type;
-      Dest  : U8;
-      Frame : Frame_Buffer;
-      Len   : Natural)
+     (M        : in out Medium_Type;
+      Dest     : U8;
+      Frame    : Frame_Buffer;
+      Len      : Natural;
+      Rssi_dBm : Integer := -60)
    is
    begin
       Check (Len <= Max_Frame_Size and then M.Queue_Count < Max_Wire,
@@ -338,21 +342,24 @@ procedure SX1231_Net_Selftest is
       M.Queue (M.Queue_Count).Dest := Dest;
       M.Queue (M.Queue_Count).Buf := Frame;
       M.Queue (M.Queue_Count).Len := Len;
+      M.Queue (M.Queue_Count).Rssi_dBm := Rssi_dBm;
    end Enqueue;
 
    procedure Pop
-     (M     : in out Medium_Type;
-      Addr  : U8;
-      Dest  : out U8;
-      Frame : out Frame_Buffer;
-      Len   : out Natural;
-      Found : out Boolean)
+     (M        : in out Medium_Type;
+      Addr     : U8;
+      Dest     : out U8;
+      Frame    : out Frame_Buffer;
+      Len      : out Natural;
+      Rssi_dBm : out Integer;
+      Found    : out Boolean)
    is
       Index : Natural := 0;
    begin
       Dest := 0;
       Frame := [others => 0];
       Len := 0;
+      Rssi_dBm := -127;
       for I in 1 .. M.Queue_Count loop
          if Index = 0
            and then (M.Queue (I).Dest = Addr
@@ -368,6 +375,7 @@ procedure SX1231_Net_Selftest is
       Dest := M.Queue (Index).Dest;
       Frame := M.Queue (Index).Buf;
       Len := M.Queue (Index).Len;
+      Rssi_dBm := M.Queue (Index).Rssi_dBm;
       if Index < M.Queue_Count then
          for J in Index .. M.Queue_Count - 1 loop
             M.Queue (J) := M.Queue (J + 1);
@@ -447,18 +455,20 @@ procedure SX1231_Net_Selftest is
    end Send_Frame;
 
    overriding procedure Recv_Frame
-     (L     : in out Fake_Radio;
-      Dest  : out U8;
-      Frame : out Frame_Buffer;
-      Len   : out Natural;
-      St    : out Rx_Result)
+     (L        : in out Fake_Radio;
+      Dest     : out U8;
+      Frame    : out Frame_Buffer;
+      Len      : out Natural;
+      Rssi_dBm : out Integer;
+      St       : out Rx_Result)
    is
       Found : Boolean := False;
    begin
-      Pop (L.M.all, L.Addr, Dest, Frame, Len, Found);
+      Pop (L.M.all, L.Addr, Dest, Frame, Len, Rssi_dBm, Found);
       if Found then
          St := Rx_Frame;
       else
+         Rssi_dBm := -127;
          St := Rx_Empty;
       end if;
    end Recv_Frame;
@@ -469,12 +479,13 @@ procedure SX1231_Net_Selftest is
    end Now_Ms;
 
    procedure Inject
-     (M       : in out Medium_Type;
-      Dest    : U8;
-      Kind    : Frame_Kind;
-      Src     : U8;
-      Seq     : U8;
-      Payload : Byte_Array)
+     (M        : in out Medium_Type;
+      Dest     : U8;
+      Kind     : Frame_Kind;
+      Src      : U8;
+      Seq      : U8;
+      Payload  : Byte_Array;
+      Rssi_dBm : Integer)
    is
       Frame  : Frame_Buffer := [others => 0];
       Len    : Natural := 0;
@@ -482,7 +493,19 @@ procedure SX1231_Net_Selftest is
    begin
       Encode_Frame (Kind, Src, Seq, Payload, Frame, Len, Enc_Ok);
       Check (Enc_Ok, "inject encode");
-      Enqueue (M, Dest, Frame, Len);
+      Enqueue (M, Dest, Frame, Len, Rssi_dBm);
+   end Inject;
+
+   procedure Inject
+     (M       : in out Medium_Type;
+      Dest    : U8;
+      Kind    : Frame_Kind;
+      Src     : U8;
+      Seq     : U8;
+      Payload : Byte_Array)
+   is
+   begin
+      Inject (M, Dest, Kind, Src, Seq, Payload, -60);
    end Inject;
 
    procedure Configure_Link
@@ -511,9 +534,10 @@ procedure SX1231_Net_Selftest is
       GSrc : U8 := 0;
       Buf  : Net_Buffer := [others => 0];
       GLen : Net_Length := 0;
+      GRssi : Integer := 0;
       FSt  : Fetch_Status := No_Data;
    begin
-      Get_Received (L, GSrc, Buf, GLen, FSt);
+      Get_Received (L, GSrc, Buf, GLen, GRssi, FSt);
       Check (FSt = Fetched, Msg & " fetched");
       Check (GSrc = Src and then GLen = Payload'Length, Msg & " header");
       Check ((for all I in 1 .. Payload'Length =>
@@ -522,13 +546,15 @@ procedure SX1231_Net_Selftest is
    end Fetch_Expect;
 
    procedure Fetch_Empty (L : in out Link; Msg : String) is
-      GSrc : U8 := 0;
-      Buf  : Net_Buffer := [others => 0];
-      GLen : Net_Length := 0;
-      FSt  : Fetch_Status := Fetched;
+      GSrc  : U8 := 0;
+      Buf   : Net_Buffer := [others => 0];
+      GLen  : Net_Length := 0;
+      GRssi : Integer := 0;
+      FSt   : Fetch_Status := Fetched;
    begin
-      Get_Received (L, GSrc, Buf, GLen, FSt);
+      Get_Received (L, GSrc, Buf, GLen, GRssi, FSt);
       Check (FSt = No_Data, Msg & " no second payload");
+      Check (GRssi = -127, Msg & " no data rssi sentinel");
    end Fetch_Empty;
 
    procedure Test_Clean_Delivery is
@@ -1124,6 +1150,47 @@ procedure SX1231_Net_Selftest is
       Put_Line ("PASS wrong ack src and seq");
    end Test_Wrong_Ack;
 
+   procedure Test_Rssi_Association is
+      LB    : Link;
+      Ev    : Link_Event := Nothing;
+      P0    : constant Byte_Array (1 .. 2) := [16#50#, 16#00#];
+      P1    : constant Byte_Array (1 .. 2) := [16#51#, 16#01#];
+      Src   : U8 := 0;
+      Buf   : Net_Buffer := [others => 0];
+      Len   : Net_Length := 0;
+      Rssi  : Integer := 0;
+      FSt   : Fetch_Status := No_Data;
+   begin
+      Reset_Medium;
+      Configure_Link (LB, 2);
+      Inject (Shared_M, 2, Data_Frame, 1, 0, P0, Rssi_dBm => -52);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "rssi recv zero");
+      Inject (Shared_M, 2, Data_Frame, 1, 1, P1, Rssi_dBm => -71);
+      LB.Service (Shared_B, Ev);
+      Check (Ev = Data_Received, "rssi recv one");
+
+      Get_Received (LB, Src, Buf, Len, Rssi, FSt);
+      Check (FSt = Fetched, "rssi fetch zero");
+      Check (Len = 2 and then Buf (1) = 16#50# and then Buf (2) = 16#00#,
+             "rssi zero payload");
+      Check (Rssi = -52, "rssi zero matches own frame");
+
+      Get_Received (LB, Src, Buf, Len, Rssi, FSt);
+      Check (FSt = Fetched, "rssi fetch one");
+      Check (Len = 2 and then Buf (1) = 16#51# and then Buf (2) = 16#01#,
+             "rssi one payload");
+      Check (Rssi = -71, "rssi one matches own frame");
+
+      Get_Received (LB, Src, Buf, Len, Rssi, FSt);
+      Check (FSt = No_Data, "rssi fetch empty");
+      Check (Rssi = -127, "rssi no data sentinel");
+      Check (Src = 0 and then Len = 0, "rssi no data zero fields");
+      Check ((for all I in Buf'Range => Buf (I) = 0),
+             "rssi no data zero payload");
+      Put_Line ("PASS rssi association");
+   end Test_Rssi_Association;
+
    procedure Test_Mixed_Busy is
       LA : Link;
       Ev : Link_Event := Nothing;
@@ -1181,5 +1248,6 @@ begin
    Test_Wrong_Dest;
    Test_Wrong_Ack;
    Test_Mixed_Busy;
+   Test_Rssi_Association;
    Put_Line ("SELFTEST OK");
 end SX1231_Net_Selftest;

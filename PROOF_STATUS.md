@@ -14,16 +14,16 @@ on all core crates. The proof configuration in each crate project uses a
 | `SX1231_Codec` | On | 91 | 0 | Postconditions give exact `Ok` characterization for `Encode_FIFO_Frame` and `Decode_FIFO_Frame`. |
 | `SX1231_Driver` | On | 208 | 0 | `Global => null` on `Radio_Bus`; bounded polling loops with `Loop_Variant`/`Loop_Invariant`; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`; `Set_AES_Key` contract and AES key reload in `Initialize`. The public `Is_Payload_Ready` wrapper is the documented exception described below. |
 | `SX1231_Driver.Is_Payload_Ready` wrapper | Off | 0 | 0 | SPARK forbids `in out` parameters on functions, and the public API is kept stable. The wrapper only calls the proved `Poll_Payload_Ready` helper and never changes `R`. Its postcondition is preserved for documentation. |
-| `SX1231_Net` | On | 100 | 0 | Polled link engine: sender/receiver state machine, 4-slot receive ring invariant, `Outstanding_Sends <= 1` ghost invariant, fault/`Reinitialize` contracts, loop invariants and variants. |
+| `SX1231_Net` | On | 102 | 0 | Polled link engine: sender/receiver state machine, 4-slot receive ring invariant with per-slot RSSI, `Outstanding_Sends <= 1` ghost invariant, fault/`Reinitialize` contracts, loop invariants and variants. |
 | `SX1231_Net.Frame_Codec` | On | 70 | 0 | Exact wire encode/decode success characterizations; reserved Ctrl bits rejected and ACK frames with payload rejected. |
 | `SX1231_Net.Dedupe` | On | 40 | 0 | Peer table invariant; separate `Is_Duplicate` query and `Record_Peer` update; duplicate leaves table unchanged; new frame records `(Src, Seq)`. |
-| `SX1231_Net.SX1231_Link` | On | 30 | 0 | Adapter status mapping, bounded conversion loops, membership in `Link_Radio`. |
+| `SX1231_Net.SX1231_Link` | On | 31 | 0 | Adapter status mapping, bounded conversion loops, membership in `Link_Radio`, RSSI forwarding. |
 | `SX1231_Link` `Conv_Pkg` / `Glue` | Off | 0 | 0 | Documented TCB glue: address-to-pointer conversion and `SX1231_Driver` calls. |
 | Crate total: `sh1107` | On | 125 | 0 | |
 | Crate total: `gfx_1bit` | On | 51 | 0 | |
 | Crate total: `ds3231` | On | 126 | 0 | |
 | Crate total: `sx1231` | On | 299 | 0 | Sum of `SX1231_Codec` and `SX1231_Driver`. |
-| Crate total: `sx1231_net` | On | 240 | 0 | Sum of the four `sx1231_net` package rows. The canonical run on `sx1231_net.gpr` also proves the `sx1231` dependency (299 checks), 539 checks in total, 0 unproved. |
+| Crate total: `sx1231_net` | On | 243 | 0 | Sum of the four `sx1231_net` package rows. The canonical run on `sx1231_net.gpr` also proves the `sx1231` dependency (299 checks), 542 checks in total, 0 unproved. |
 
 Counting method: each row counts every passed check reported per unit (flow
 checks plus proof checks); the crate total is the sum of its package rows.
@@ -88,7 +88,8 @@ against the `SPARK_Mode (Off)` implementations (the RP2040 adapters, the
 are part of the trusted computing base.
 
 The `Global => null` contracts on `SX1231_Net.Link_Radio` (`Send_Frame`,
-`Recv_Frame`, `Now_Ms`) are assumed contracts as well. No implementation is
+`Recv_Frame` with per-frame `Rssi_dBm`, `Now_Ms`) are assumed contracts as
+well. No implementation is
 proved, including the self-test `Fake_Radio`. In `SX1231_Net.SX1231_Link`, the
 `Conv_Pkg` subpackage and the `Glue` package body are `SPARK_Mode (Off)`
 because they convert a stored bus address to an access-to-class-wide object
@@ -110,10 +111,10 @@ computing base. The adapter's `SPARK_Mode (On)` subprograms are proved.
   4. failed `Initialize` SPI fault leaving mode `Unknown`;
   5. dead SPI bus while checking Receive readiness returns `Err_SPI_Fault`,
      leaves mode `RX`, and zeroes the outputs.
-- `crates/sx1231_net` self-test: passes all 20 scenarios (`frame codec`,
+- `crates/sx1231_net` self-test: passes all 21 scenarios (`frame codec`,
   `dedupe`, `clean delivery`, `data drop retry`, `ack drop duplicate`,
   `all attempts dropped`, `channel busy`, `radio fault recover`, `broadcast
   data`, `sequence wraparound`, `dedupe window`, `peer eviction`, `late ack
   ignored`, `rx ring fifo`, `rx ring full`, `busy submit`, `too long`, `wrong
-  dest`, `wrong ack src and seq`, `mixed busy and sent`) and prints
-  `SELFTEST OK`.
+  dest`, `wrong ack src and seq`, `mixed busy and sent`, `rssi association`)
+  and prints `SELFTEST OK`.
