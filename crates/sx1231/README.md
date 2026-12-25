@@ -112,6 +112,10 @@ frames stay ready. Malformed lengths return `Err_Bad_Frame` without raising
   FIFO and the latched `PayloadReady` flag on a real mode transition out of
   RX, so simply rewriting the RX mode byte would leave `PayloadReady` set
   and livelock a polled receive loop on the same garbage frame.
+- In `Receive`, no packet ready returns `Err_Bad_Frame`; a bus failure while
+  checking readiness returns `Err_SPI_Fault`. When decode succeeded but the
+  final return-to-RX write fails (`Status = Err_SPI_Fault`), the received
+  frame is discarded and the outputs are zeroed by contract.
 
 ## Build, proof, and self-test
 
@@ -130,9 +134,9 @@ An RP2040 HAL SPI adapter is available in the companion crate `sx1231_rp2040`.
 | Package | SPARK mode | Total checks | Unproved | Notes |
 | --- | --- | --- | --- | --- |
 | `SX1231_Codec` | On | 91 | 0 | Exact frame encode/decode success characterizations. |
-| `SX1231_Driver` | On | 200 | 0 | `Global => null` bus contracts; bounded polling loops with variants; root-cause status and `Unknown` mode postconditions. |
+| `SX1231_Driver` | On | 201 | 0 | `Global => null` bus contracts; bounded polling loops with variants; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`. |
 | `Is_Payload_Ready` wrapper | Off | 0 | 0 | Documented exception: SPARK forbids in-out function parameters; wrapper only calls proved `Poll_Payload_Ready` and never changes `R`. |
-| Crate total | On | 291 | 0 | GNATprove level 2 (project default), 30 s timeout. |
+| Crate total | On | 292 | 0 | GNATprove level 2 (project default), 30 s timeout. |
 
 ## License
 

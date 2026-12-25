@@ -143,6 +143,10 @@ package SX1231_Driver is
           and then Last_RSSI_dBm (R) = Last_RSSI_dBm (R)'Old;
 
    --  Drain one packet from the FIFO while leaving the radio in RX.
+   --  No packet ready returns Err_Bad_Frame; a bus failure while checking
+   --  readiness returns Err_SPI_Fault. When decode succeeded but the final
+   --  return-to-RX write fails (Status = Err_SPI_Fault), the received frame
+   --  is discarded — the outputs are zeroed by contract.
    --  Status reports the first (root-cause) error and is never masked by
    --  a later recovery failure. A corrupt length byte or corrupt frame is
    --  recovered by passing through Standby, which clears the FIFO and the

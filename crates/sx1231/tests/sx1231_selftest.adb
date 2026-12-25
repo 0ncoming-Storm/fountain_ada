@@ -716,6 +716,29 @@ procedure SX1231_Selftest is
       Check ((for all I in Payload'Range => Payload (I) = 0),
              "rx restore fault payload cleared");
       Bus.Fail_Writes_After := Natural'Last;
+
+      --  The restore fault above left the radio in Unknown; initialize
+      --  again so the dead-bus readiness check starts from RX.
+      Prepare_Init (Bus);
+      Initialize (R, Bus, Cfg, St);
+      Check (St = Status_Code'(Ok), "rx reinit after dead bus setup");
+      Check (Current_Mode (R) = RX, "rx reinit mode RX");
+
+      --  Dead SPI bus while checking readiness must report Err_SPI_Fault,
+      --  not Err_Bad_Frame, and must leave the radio in RX.
+      Bus.Fail_SPI := True;
+      Bus.DIO0 := False;
+      Dest := 77;
+      Payload_L := 5;
+      Payload := [others => 16#33#];
+      Receive (R, Bus, Dest, Payload, Payload_L, St);
+      Check (St = Status_Code'(Err_SPI_Fault),
+             "rx dead bus status SPI fault");
+      Check (Current_Mode (R) = RX, "rx dead bus mode stays RX");
+      Check (Dest = 0 and Payload_L = 0, "rx dead bus cleared");
+      Check ((for all I in Payload'Range => Payload (I) = 0),
+             "rx dead bus payload cleared");
+      Bus.Fail_SPI := False;
       Put_Line ("PASS receive");
    end Test_Receive;
 

@@ -319,17 +319,25 @@ package body SX1231_Driver is
       St         : Bus_Status := Bus_Status'(Ok);
       Decode_Ok  : Boolean := False;
       Restore_Ok : Boolean := False;
-      Ready      : Boolean := False;
    begin
       Dest_Addr := 0;
       Payload := [others => 0];
       Payload_Len := 0;
       Status := Status_Code'(Ok);
 
-      Poll_Payload_Ready (Bus, Ready);
-      if not Ready then
-         Status := Err_Bad_Frame;
-         return;
+      --  Readiness check inlined (instead of Poll_Payload_Ready) so a bus
+      --  failure while reading the IRQ flags is reported as Err_SPI_Fault
+      --  rather than collapsed into "no packet ready".
+      if not Bus.Read_DIO0 then
+         Read_Reg (Bus, Reg_Irq_Flags_2, Raw, St);
+         if St /= Bus_Status'(Ok) then
+            Status := Err_SPI_Fault;
+            return;
+         end if;
+         if (Raw and 16#04#) = 0 then
+            Status := Err_Bad_Frame;
+            return;
+         end if;
       end if;
 
       Read_Reg (Bus, Reg_Rssi_Value, Raw, St);

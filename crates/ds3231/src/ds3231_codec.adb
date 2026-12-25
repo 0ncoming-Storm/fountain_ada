@@ -94,7 +94,7 @@ package body DS3231_Codec is
       Mon_Raw  : constant U8 :=
         Regs (Natural (Reg_Month)) and Mask_Month;
       Yr_Raw   : constant U8 := Regs (Natural (Reg_Year));
-      Sec, Min, Hr, Day, Mon, Yr : Natural;
+      Sec, Min, Hr, Wday, Day, Mon, Yr : Natural;
       Year : Natural;
    begin
       Now := Default_Time;
@@ -118,6 +118,7 @@ package body DS3231_Codec is
       Sec := From_BCD (Sec_Raw);
       Min := From_BCD (Min_Raw);
       Hr := From_BCD (Hr_Raw);
+      Wday := From_BCD (Day_Raw);
       Day := From_BCD (Date_Raw);
       Mon := From_BCD (Mon_Raw);
       Yr := From_BCD (Yr_Raw);
@@ -125,6 +126,8 @@ package body DS3231_Codec is
       if Sec > 59
         or else Min > 59
         or else Hr > 23
+        or else Wday < 1
+        or else Wday > 7
         or else Day < 1
         or else Mon < 1
         or else Mon > 12

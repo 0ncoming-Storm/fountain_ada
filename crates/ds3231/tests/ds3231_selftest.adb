@@ -294,6 +294,16 @@ procedure DS3231_Selftest is
       Check (not Valid, "12-hour mode invalid");
 
       Regs := Good;
+      Regs (Natural (Reg_Day)) := 16#00#;
+      Decode_Time_Registers (Regs, Now, Valid);
+      Check (not Valid, "weekday 0 invalid");
+
+      Regs := Good;
+      Regs (Natural (Reg_Day)) := 16#08#;
+      Decode_Time_Registers (Regs, Now, Valid);
+      Check (not Valid, "weekday 8 invalid after mask");
+
+      Regs := Good;
       Regs (Natural (Reg_Date)) := 16#00#;
       Decode_Time_Registers (Regs, Now, Valid);
       Check (not Valid, "day 0 invalid");

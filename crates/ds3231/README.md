@@ -103,9 +103,9 @@ An RP2040 HAL implementation is available in the companion crate
 
 | Package | SPARK mode | Total checks | Unproved | Notes |
 | --- | --- | --- | --- | --- |
-| `DS3231_Codec` | On | 106 | 0 | Exact register encoding and exact `Valid` decode characterization. |
+| `DS3231_Codec` | On | 110 | 0 | Exact register encoding and exact `Valid` decode characterization. |
 | `DS3231_Driver` | On | 16 | 0 | Error-path postconditions: default time, stopped/OSF flags, status domain. |
-| Crate total | On | 122 | 0 | GNATprove level 2 (project default), 30 s timeout. |
+| Crate total | On | 126 | 0 | GNATprove level 2 (project default), 30 s timeout. |
 
 ## License
 

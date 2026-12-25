@@ -147,6 +147,7 @@ package DS3231_Codec is
                    and Mask_Hours_24) and then
         (Regs (Natural (Reg_Hours)) and Bit_12_24_Mode) = 0 and then
         Valid_BCD (Regs (Natural (Reg_Day)) and Mask_Day) and then
+        From_BCD (Regs (Natural (Reg_Day)) and Mask_Day) in 1 .. 7 and then
         Valid_BCD (Regs (Natural (Reg_Date)) and Mask_Date) and then
         Valid_BCD (Regs (Natural (Reg_Month)) and Mask_Month) and then
         Valid_BCD (Regs (Natural (Reg_Year))) and then
@@ -178,6 +179,8 @@ package DS3231_Codec is
            (Regs (Natural (Reg_Hours)) and Bit_12_24_Mode) = 0
            and then
            Valid_BCD (Regs (Natural (Reg_Day)) and Mask_Day)
+           and then
+           From_BCD (Regs (Natural (Reg_Day)) and Mask_Day) in 1 .. 7
            and then
            Valid_BCD (Regs (Natural (Reg_Date)) and Mask_Date)
            and then
