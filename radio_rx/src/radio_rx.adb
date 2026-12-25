@@ -3,7 +3,7 @@ with Gfx_1bit;
 with HAL;
 with RP.Device;
 with RP.GPIO;               use RP.GPIO;
-with RP2040_I2C_Writer;
+with RP2040_I2C1_Bus;
 with RP2040_SX1231_Bus;
 with SH1107_Codec;
 with SH1107_Driver;
@@ -31,7 +31,7 @@ procedure Radio_Rx is
      (TX_Buffer_Size => 256,
       RX_Buffer_Size => 256);
 
-   OLED_Port : RP2040_I2C_Writer.RP2040_Writer
+   I2C_Bus : aliased RP2040_I2C1_Bus.I2C1_Bus
      (RP.Device.I2CM_1'Access);
    Radio_Bus : RP2040_SX1231_Bus.RP2040_Bus
      (RP.Device.SPI_1'Access);
@@ -46,7 +46,8 @@ procedure Radio_Rx is
       Is_HCW            => True,
       LBT_Threshold_dBm => -85,
       LBT_Timeout_Ms    => 50,
-      AES_Enabled       => False);
+      AES_Enabled       => False,
+      AES_Key           => [others => 0]);
 
    Radio_Ok       : Boolean := False;
    USB_Ready      : Boolean := False;
@@ -214,7 +215,7 @@ procedure Radio_Rx is
         "RSSI:" & Trim_LL (Accum (Last_Rssi_dBm)) & "dBm";
    begin
       if Was_Flipped then
-         SH1107_Driver.Set_Flip (Display, OLED_Port, False, St);
+         SH1107_Driver.Set_Flip (Display, I2C_Bus, False, St);
       end if;
       Gfx.Clear (On => False);
 
@@ -236,14 +237,14 @@ procedure Radio_Rx is
       Gfx.Draw_String (0, 54, "A:RST B:FLIP C:BLK", Invert => False);
 
       if Was_Flipped then
-         SH1107_Driver.Set_Flip (Display, OLED_Port, True, St);
+         SH1107_Driver.Set_Flip (Display, I2C_Bus, True, St);
       end if;
    end Render_Receiver;
 
    procedure Refresh_Display is
    begin
       Render_Receiver;
-      SH1107_Driver.Flush (Display, OLED_Port, Flush_St);
+      SH1107_Driver.Flush (Display, I2C_Bus, Flush_St);
    end Refresh_Display;
 
 begin
@@ -271,9 +272,8 @@ begin
 
    --  Allow the SH1107 power rail to settle before init.
    delay until Clock + Milliseconds (100);
-   RP2040_I2C_Writer.Configure_Bus;
-   RP2040_I2C_Writer.Set_Baudrate (400_000);
-   SH1107_Driver.Init (Display, OLED_Port, OLED_St);
+   RP2040_I2C1_Bus.Configure_Bus (I2C_Bus, 400_000);
+   SH1107_Driver.Init (Display, I2C_Bus, OLED_St);
    Set_Step ("STEP 0: OLED");
    Refresh_Display;
    OLED_Ready := (OLED_St = SH1107_Driver.Ok);
@@ -466,10 +466,10 @@ begin
                        SH1107_Driver.Ok;
                   begin
                      SH1107_Driver.Set_Flip
-                       (Display, OLED_Port, Target, St);
+                       (Display, I2C_Bus, Target, St);
                      if St = SH1107_Driver.Ok then
                         SH1107_Driver.Flush
-                          (Display, OLED_Port, St);
+                          (Display, I2C_Bus, St);
                      end if;
                   end;
                end if;
@@ -482,10 +482,10 @@ begin
                        SH1107_Driver.Ok;
                   begin
                      SH1107_Driver.Set_Blank
-                       (Display, OLED_Port, Target, St);
+                       (Display, I2C_Bus, Target, St);
                      if St = SH1107_Driver.Ok and then not Target then
                         SH1107_Driver.Flush
-                          (Display, OLED_Port, St);
+                          (Display, I2C_Bus, St);
                      end if;
                   end;
                end if;
@@ -498,7 +498,7 @@ begin
 
          if not OLED_Ready and then Clock >= Next_OLED_Retry then
             Next_OLED_Retry := Clock + Milliseconds (500);
-            SH1107_Driver.Init (Display, OLED_Port, OLED_St);
+            SH1107_Driver.Init (Display, I2C_Bus, OLED_St);
             Refresh_Display;
             OLED_Ready := (OLED_St = SH1107_Driver.Ok
                            and then Flush_St = SH1107_Driver.Ok);

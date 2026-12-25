@@ -2,7 +2,7 @@ with Ada.Real_Time;     use Ada.Real_Time;
 with App_UI;
 with RP.Device;
 with RP.GPIO;           use RP.GPIO;
-with RP2040_I2C_Writer;
+with RP2040_I2C1_Bus;
 with SH1107_Driver;     use SH1107_Driver;
 with USB.Device;
 with USB.Device.Serial;
@@ -23,7 +23,8 @@ procedure Hello_Usb is
 
    Display     : SH1107_Driver.Display;
    I2C_Baudrate : constant Positive := 400_000;
-   Panel : RP2040_I2C_Writer.RP2040_Writer (RP.Device.I2CM_1'Access);
+   I2C_Bus : aliased RP2040_I2C1_Bus.I2C1_Bus
+     (RP.Device.I2CM_1'Access);
    State       : App_UI.UI_State;
 
    Prev_A, Prev_B, Prev_C : Boolean := False;
@@ -36,9 +37,9 @@ procedure Hello_Usb is
    procedure Press (Btn : App_UI.Button) is
       St : Write_Status;
    begin
-      App_UI.Handle_Button (State, Display, Panel, Btn, St);
+      App_UI.Handle_Button (State, Display, I2C_Bus, Btn, St);
       App_UI.Render (State, Display);
-      Flush (Display, Panel, St);
+      Flush (Display, I2C_Bus, St);
    end Press;
 
    function Baudrate_Tag (Rate : Positive) return String is
@@ -66,12 +67,12 @@ procedure Hello_Usb is
 
    procedure Init_And_Draw is
    begin
-      Init (Display, Panel, Init_St);
+      Init (Display, I2C_Bus, Init_St);
       if Init_St = Ok then
          State.Flipped := False;
          State.Blanked := False;
          App_UI.Render (State, Display);
-         Flush (Display, Panel, Init_St);
+         Flush (Display, I2C_Bus, Init_St);
          OLED_Ready := (Init_St = Ok);
       end if;
    end Init_And_Draw;
@@ -101,8 +102,7 @@ begin
 
    --  Allow the SH1107 power rail to settle before init.
    delay until Clock + Milliseconds (100);
-   RP2040_I2C_Writer.Configure_Bus;
-   RP2040_I2C_Writer.Set_Baudrate (I2C_Baudrate);
+   RP2040_I2C1_Bus.Configure_Bus (I2C_Bus, 400_000);
    App_UI.Set_Status_Tag (State, Baudrate_Tag (I2C_Baudrate));
    Init_And_Draw;
 

@@ -1,5 +1,9 @@
 # sh1107_rp2040
 
+> **Shared I2C1 bus:** for boards where the OLED and RTC FeatherWings share
+> I2C1, prefer the `rp2040_i2c1_bus` crate. Calling both `Configure_Bus`
+> routines reconfigures the same peripheral and fights over the baudrate.
+
 RP2040 HAL I2C adapter for the `sh1107` driver crate. It implements
 `SH1107_Driver.I2C_Writer` and connects the display driver to
 `RP.I2C_Master` on I2C1.

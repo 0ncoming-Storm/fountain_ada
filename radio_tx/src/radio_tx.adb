@@ -3,7 +3,7 @@ with DS3231_Driver;
 with HAL;
 with RP.Device;
 with RP.GPIO;               use RP.GPIO;
-with RP2040_DS3231_Bus;
+with RP2040_I2C1_Bus;
 with RP2040_SX1231_Bus;
 with SX1231_Codec;
 with SX1231_Driver;
@@ -27,7 +27,7 @@ procedure Radio_Tx is
      (TX_Buffer_Size => 256,
       RX_Buffer_Size => 256);
 
-   RTC_Bus   : RP2040_DS3231_Bus.RP2040_Bus
+   I2C_Bus : aliased RP2040_I2C1_Bus.I2C1_Bus
      (RP.Device.I2CM_1'Access);
    Radio_Bus : RP2040_SX1231_Bus.RP2040_Bus
      (RP.Device.SPI_1'Access);
@@ -41,7 +41,8 @@ procedure Radio_Tx is
       Is_HCW            => True,
       LBT_Threshold_dBm => -85,
       LBT_Timeout_Ms    => 50,
-      AES_Enabled       => False);
+      AES_Enabled       => False,
+      AES_Key           => [others => 0]);
 
    RTC_St        : DS3231_Driver.IO_Status := DS3231_Driver.Ok;
    OSF_Tripped   : Boolean := False;
@@ -91,8 +92,8 @@ begin
 
    --  Allow the 3.3V rail and the DS3231 to settle before I2C traffic.
    delay until Clock + Milliseconds (100);
-   RP2040_DS3231_Bus.Configure_Bus (RTC_Bus, 400_000);
-   DS3231_Driver.Init (RTC_Bus, OSF_Tripped, RTC_St);
+   RP2040_I2C1_Bus.Configure_Bus (I2C_Bus, 400_000);
+   DS3231_Driver.Init (I2C_Bus, OSF_Tripped, RTC_St);
 
    if not USB.Device.Register_Class
      (This  => USB_Stack,

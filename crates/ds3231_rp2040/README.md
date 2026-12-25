@@ -1,5 +1,9 @@
 # ds3231_rp2040
 
+> **Shared I2C1 bus:** for boards where the OLED and RTC FeatherWings share
+> I2C1, prefer the `rp2040_i2c1_bus` crate. Calling both `Configure_Bus`
+> routines reconfigures the same peripheral and fights over the baudrate.
+
 RP2040 HAL I2C adapter for the `ds3231` driver crate. It implements
 `DS3231_Driver.I2C_Bus` over `RP.I2C_Master` on I2C1.
 

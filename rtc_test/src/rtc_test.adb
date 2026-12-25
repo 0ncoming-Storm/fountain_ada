@@ -4,7 +4,7 @@ with DS3231_Driver;
 with HAL;
 with RP.Device;
 with RP.GPIO;               use RP.GPIO;
-with RP2040_DS3231_Bus;     use RP2040_DS3231_Bus;
+with RP2040_I2C1_Bus;
 with USB;
 with USB.Device;
 with USB.Device.Serial;
@@ -21,8 +21,9 @@ procedure Rtc_Test is
      (TX_Buffer_Size => 256,
       RX_Buffer_Size => 256);
 
-   Bus      : RP2040_Bus (RP.Device.I2CM_1'Access);
-   Baudrate : DS3231_Baudrate := 400_000;
+   I2C_Bus  : aliased RP2040_I2C1_Bus.I2C1_Bus
+     (RP.Device.I2CM_1'Access);
+   Baudrate : RP2040_I2C1_Bus.I2C1_Baudrate := 400_000;
 
    RTC_Ready : Boolean := False;
    Next_Tick : Time := Clock + Seconds (1);
@@ -84,7 +85,9 @@ procedure Rtc_Test is
       end case;
    end Status_Image;
 
-   function Rate_Tag (Rate : DS3231_Baudrate) return String is
+   function Rate_Tag
+     (Rate : RP2040_I2C1_Bus.I2C1_Baudrate) return String
+   is
    begin
       if Rate = 400_000 then
          return "400kHz";
@@ -103,7 +106,7 @@ procedure Rtc_Test is
       OSF : Boolean;
       St  : DS3231_Driver.IO_Status;
    begin
-      DS3231_Driver.Init (Bus, OSF, St);
+      DS3231_Driver.Init (I2C_Bus, OSF, St);
       RTC_Ready := St = DS3231_Driver.Ok;
       if Report then
          Send ("INIT | OSF=" & Bool_Image (OSF) & " | Status="
@@ -117,9 +120,9 @@ procedure Rtc_Test is
       OSF     : Boolean;
       OSF_St  : DS3231_Driver.IO_Status;
    begin
-      DS3231_Driver.Read_Time (Bus, Now, Time_St);
+      DS3231_Driver.Read_Time (I2C_Bus, Now, Time_St);
       USB_Stack.Poll;
-      DS3231_Driver.Check_Oscillator_Stopped (Bus, OSF, OSF_St);
+      DS3231_Driver.Check_Oscillator_Stopped (I2C_Bus, OSF, OSF_St);
       if Time_St = DS3231_Driver.Ok then
          Send (Format_Time (Now) & " | OSF=" & Bool_Image (OSF)
            & " | Rate=" & Rate_Tag (Baudrate) & " | Status="
@@ -211,10 +214,10 @@ procedure Rtc_Test is
                OSF    : Boolean;
                OSF_St : DS3231_Driver.IO_Status;
             begin
-               DS3231_Driver.Set_Time (Bus, Target, St);
+               DS3231_Driver.Set_Time (I2C_Bus, Target, St);
                if St = DS3231_Driver.Ok then
                   DS3231_Driver.Check_Oscillator_Stopped
-                    (Bus, OSF, OSF_St);
+                    (I2C_Bus, OSF, OSF_St);
                   if OSF_St = DS3231_Driver.Ok then
                      Send ("SET 2026-12-24 16:21:00 | OSF="
                        & Bool_Image (OSF) & " | Status=OK" & CRLF);
@@ -234,7 +237,7 @@ procedure Rtc_Test is
             else
                Baudrate := 400_000;
             end if;
-            Set_Baudrate (Bus, Baudrate);
+            RP2040_I2C1_Bus.Set_Baudrate (I2C_Bus, Baudrate);
             Send ("BAUDRATE=" & Rate_Tag (Baudrate) & CRLF);
 
          when 'i' | 'I' =>
@@ -258,7 +261,7 @@ procedure Rtc_Test is
             if not Sync_Overflow and then Sync_Len = 19
               and then Parse_Sync_Time (Sync_Buf, Target)
             then
-               DS3231_Driver.Set_Time (Bus, Target, St);
+               DS3231_Driver.Set_Time (I2C_Bus, Target, St);
                if St = DS3231_Driver.Ok then
                   Send ("SYNCED " & Format_Time (Target)
                     & " | OSF=FALSE | Status=OK" & CRLF);
@@ -297,7 +300,7 @@ begin
 
    --  Complete slow I2C init before USB enumeration starts, so that
    --  USB_Stack.Poll can service setup packets without interruption.
-   Configure_Bus (Bus, Baudrate);
+   RP2040_I2C1_Bus.Configure_Bus (I2C_Bus, 400_000);
    Do_Init;
 
    if not USB.Device.Register_Class

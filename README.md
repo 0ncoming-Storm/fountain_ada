@@ -42,6 +42,8 @@ The SH1107 coordinate mapping is:
 - `crates/sh1107/`: SPARK-proved, hardware-agnostic SH1107 codec, driver, and
   publish-ready Alire crate.
 - `crates/sh1107_rp2040/`: RP2040 HAL I2C adapter crate for the SH1107 driver.
+- `crates/rp2040_i2c1_bus/`: shared RP2040 HAL I2C1 adapter crate for the
+  SH1107 OLED and DS3231 RTC drivers (one bus configuration for both).
 - `crates/gfx_1bit/`: generic 1-bit graphics crate, proof harness in
   `proofs/`, and publish-ready Alire metadata.
 - `app_ui/`: shared OLED showcase UI (five screens, state, button logic);

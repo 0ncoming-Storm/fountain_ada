@@ -16,11 +16,11 @@ light_tasking_rp2040 = "^16.1.0"
 rp2040_hal = "^3.0.0-alpha2"
 usb_embedded = "^1.0.1"
 ds3231 = "~0.1.0"
-ds3231_rp2040 = "~0.1.0"
+rp2040_i2c1_bus = "~0.1.0"
 rp2040_app_boot = "~0.1.0"
 
 [[pins]]
 rp2040_hal = { url='https://github.com/JeremyGrosser/rp2040_hal', branch='3.x' }
 ds3231 = { path = "../crates/ds3231" }
-ds3231_rp2040 = { path = "../crates/ds3231_rp2040" }
+rp2040_i2c1_bus = { path = "../crates/rp2040_i2c1_bus" }
 rp2040_app_boot = { path = "../crates/rp2040_app_boot" }
