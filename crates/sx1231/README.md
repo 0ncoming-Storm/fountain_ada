@@ -91,6 +91,23 @@ reads the frame, decodes it, and leaves the radio in RX so additional queued
 frames stay ready. Malformed lengths return `Err_Bad_Frame` without raising
 `Constraint_Error`.
 
+## Error handling
+
+- `Status` always reports the first (root-cause) error of an operation. A
+  later cleanup or recovery failure never masks it.
+- If a bus failure makes it impossible to return the radio to RX, the new
+  `Unknown` literal of `Operating_Mode` is reported by `Current_Mode`.
+  Call `Initialize` again whenever `Current_Mode` returns `Unknown`.
+- In `Transmit`, a cleanup fault only becomes `Err_SPI_Fault` when the TX
+  attempt itself succeeded; otherwise the attempt's own error (for example
+  `Err_Tx_Timeout`) is preserved and the cleanup fault is visible as
+  `Current_Mode = Unknown`.
+- In `Receive`, a corrupt length byte or corrupt frame is recovered by
+  passing through Standby before re-entering RX. The SX1231 only clears the
+  FIFO and the latched `PayloadReady` flag on a real mode transition out of
+  RX, so simply rewriting the RX mode byte would leave `PayloadReady` set
+  and livelock a polled receive loop on the same garbage frame.
+
 ## Build, proof, and self-test
 
 ```sh
