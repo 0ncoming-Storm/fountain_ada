@@ -20,6 +20,7 @@ sh1107 = "~0.1.0"
 rp2040_i2c1_bus = "~0.1.0"
 sx1231 = "~0.1.0"
 sx1231_rp2040 = "~0.1.0"
+sx1231_net = "~0.1.0"
 rp2040_app_boot = "~0.1.0"
 
 [[pins]]
@@ -29,4 +30,5 @@ sh1107 = { path = "../crates/sh1107" }
 rp2040_i2c1_bus = { path = "../crates/rp2040_i2c1_bus" }
 sx1231 = { path = "../crates/sx1231" }
 sx1231_rp2040 = { path = "../crates/sx1231_rp2040" }
+sx1231_net = { path = "../crates/sx1231_net" }
 rp2040_app_boot = { path = "../crates/rp2040_app_boot" }
