@@ -51,7 +51,11 @@ The SH1107 coordinate mapping is:
   pins.
 - `ui_sim/`: Linux simulator, virtual panel, self test, and GTK viewer in
   `tools/`; runs the shared `app_ui` showcase through path pins.
-- `sx1231/`: draft SX1231/RFM69HCW radio interface (not migrated yet).
+- `crates/sx1231/`: SPARK-proved SX1231/RFM69HCW codec and driver crate.
+- `crates/sx1231_rp2040/`: RP2040 HAL SPI adapter crate for the `sx1231` driver.
+- `crates/sx1231_net/`: SPARK-proved hardware-agnostic acknowledged-transfer
+  link layer for packet radios (`SX1231_Net`, `Frame_Codec`, `Dedupe`, and the
+  `SX1231_Link` adapter) with a fault-injection self-test.
 - `SPEC.md`: system design.
 - `OLED_DRIVER.md`: driver status, geometry, and hardware notes.
 

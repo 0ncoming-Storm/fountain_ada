@@ -1,7 +1,7 @@
 # Proof status
 
 GNATprove level 2 (`--level=2 --checks-as-errors=on --report=all -j0`) was run
-on all four core crates. The proof configuration in each crate project uses a
+on all core crates. The proof configuration in each crate project uses a
 30 s timeout.
 
 | Package | SPARK mode | Total checks | Unproved | Notes |
@@ -14,10 +14,16 @@ on all four core crates. The proof configuration in each crate project uses a
 | `SX1231_Codec` | On | 91 | 0 | Postconditions give exact `Ok` characterization for `Encode_FIFO_Frame` and `Decode_FIFO_Frame`. |
 | `SX1231_Driver` | On | 201 | 0 | `Global => null` on `Radio_Bus`; bounded polling loops with `Loop_Variant`/`Loop_Invariant`; root-cause status and `Unknown` mode postconditions; dead-bus readiness check reports `Err_SPI_Fault`. The public `Is_Payload_Ready` wrapper is the documented exception described below. |
 | `SX1231_Driver.Is_Payload_Ready` wrapper | Off | 0 | 0 | SPARK forbids `in out` parameters on functions, and the public API is kept stable. The wrapper only calls the proved `Poll_Payload_Ready` helper and never changes `R`. Its postcondition is preserved for documentation. |
+| `SX1231_Net` | On | 52 | 0 | Polled link engine: sender/receiver state machine, `Outstanding_Sends <= 1` ghost invariant, fault/`Reinitialize` contracts, loop invariants and variants. |
+| `SX1231_Net.Frame_Codec` | On | 59 | 0 | Exact wire encode/decode success characterizations; reserved Ctrl bits rejected. |
+| `SX1231_Net.Dedupe` | On | 19 | 0 | Peer table invariant; duplicate leaves table unchanged; new frame records `(Src, Seq)`. |
+| `SX1231_Net.SX1231_Link` | On | 17 | 0 | Adapter status mapping, bounded conversion loops, membership in `Link_Radio`. |
+| `SX1231_Link` `Conv_Pkg` / `Glue` | Off | 0 | 0 | Documented TCB glue: address-to-pointer conversion and `SX1231_Driver` calls. |
 | Crate total: `sh1107` | On | 125 | 0 | |
 | Crate total: `gfx_1bit` | On | 51 | 0 | |
 | Crate total: `ds3231` | On | 126 | 0 | |
 | Crate total: `sx1231` | On | 292 | 0 | |
+| Crate total: `sx1231_net` | On | 210 | 0 | Full project summary including flow checks; the combined run with the 292-check `sx1231` dependency proves 502 checks. Per-package rows give SPARK prover checks (147 total). |
 
 ## Proof-supporting code changes
 
@@ -51,6 +57,15 @@ on all four core crates. The proof configuration in each crate project uses a
   proof check.
 - No `pragma Suppress`, no `pragma Assume`, and no weakened existing
   preconditions or postconditions were added.
+- `SX1231_Net` adds a `Ghost` sender model `Outstanding_Sends` proved to stay
+  at most 1, a `Link_Invariant` postcondition on every public operation, and
+  `Pre'Class` on the `Link` operations. `SX1231_Net.SX1231_Link` exposes the
+  full `Adapter` record and moves the address conversion into the
+  `SPARK_Mode (Off)` nested package `Conv_Pkg` in the spec; this avoids GNAT's
+  `E0003` early-call-region error for a private extension of a limited
+  interface and for generic instantiations in primitive bodies. The driver
+  call glue `Glue` is declared `SPARK_Mode (On)` with `Global => null`
+  contracts and its body stays `SPARK_Mode (Off)` at the end of the body.
 
 ## Intentionally SPARK_Mode (Off) code
 
@@ -58,13 +73,23 @@ The `*_rp2040` adapter crates access volatile RP2040 registers and HAL
 peripherals, which are outside SPARK's model. They stay `SPARK_Mode (Off)` and
 all their loops are bounded by `Poll_Limit` or array ranges. The `ui_sim`
 virtual panel and the firmware applications also stay off; they depend on
-HAL/RTOS, volatile registers, or GTK.
+HAL/RTOS, volatile registers, or GTK. The `SX1231_Net.SX1231_Link` `Conv_Pkg`
+and `Glue` units stay off for the address-to-pointer conversion and driver
+calls described above; all other `sx1231_net` units are `SPARK_Mode (On)`.
 
 The `Global => null` contracts on the abstract bus operations (`I2C_Writer`,
 `I2C_Bus`, `Radio_Bus`) are assumed contracts. SPARK never verifies them
 against the `SPARK_Mode (Off)` implementations (the RP2040 adapters, the
 `ui_sim` virtual panel, and the self-test `Fake_Bus`). Those implementations
 are part of the trusted computing base.
+
+The `Global => null` contracts on `SX1231_Net.Link_Radio` (`Send_Frame`,
+`Recv_Frame`, `Now_Ms`) are assumed contracts as well. No implementation is
+proved, including the self-test `Fake_Radio`. In `SX1231_Net.SX1231_Link`, the
+`Conv_Pkg` subpackage and the `Glue` package body are `SPARK_Mode (Off)`
+because they convert a stored bus address to an access-to-class-wide object
+and call the `SPARK_Mode (On)` `SX1231_Driver`; they are part of the trusted
+computing base. The adapter's `SPARK_Mode (On)` subprograms are proved.
 
 ## Self-tests
 
@@ -81,3 +106,8 @@ are part of the trusted computing base.
   4. failed `Initialize` SPI fault leaving mode `Unknown`;
   5. dead SPI bus while checking Receive readiness returns `Err_SPI_Fault`,
      leaves mode `RX`, and zeroes the outputs.
+- `crates/sx1231_net` self-test: passes all 13 scenarios (`frame codec`,
+  `dedupe`, `clean delivery`, `data drop retry`, `ack drop duplicate`,
+  `all attempts dropped`, `channel busy`, `radio fault recover`, `broadcast
+  data`, `sequence wraparound`, `dedupe window`, `peer eviction`, `late ack
+  ignored`) and prints `SELFTEST OK`.
