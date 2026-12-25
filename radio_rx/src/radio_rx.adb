@@ -32,8 +32,6 @@ with USB.Device.Serial;
 procedure Radio_Rx is
    use type SH1107_Driver.Write_Status;
    use type SX1231_Driver.Status_Code;
-   use type SX1231_Net.Fetch_Status;
-   use type SX1231_Net.Link_Event;
    use type USB.Device.Init_Result;
 
    type Seq_Number is mod 65536;
@@ -92,11 +90,13 @@ procedure Radio_Rx is
    Serial_Enabled : Boolean := False;
 
    Start_Time      : constant Time := Clock;
+   Last_Fetch_Time : Time := Start_Time;
    Next_Stat       : Time := Clock + Seconds (5);
    Next_Sample     : Time := Clock + Milliseconds (20);
    Next_Display    : Time := Clock + Milliseconds (250);
    Next_OLED_Retry : Time := Clock + Milliseconds (500);
    Next_Radio_Retry : Time := Clock + Seconds (1);
+   Next_Heartbeat  : Time := Clock + Seconds (1);
    Display_Dirty   : Boolean := False;
 
    --  Delivery statistics. 64-bit accumulators for 24 h runs and
@@ -112,6 +112,14 @@ procedure Radio_Rx is
    Rssi_Max       : Accum := 0;
    Rssi_Sum       : Accum := 0;
    Rssi_Count     : Accum := 0;
+
+   --  Per-frame RSSI history ring for the bottom bar graph. The -127
+   --  sentinel draws no bar. Cleared by button A.
+   History_Size : constant := 32;
+   type Rssi_History_Array is array (0 .. History_Size - 1) of Integer;
+   Rssi_History  : Rssi_History_Array := [others => -127];
+   History_Index : Natural range 0 .. History_Size - 1 := 0;
+   History_Count : Natural range 0 .. History_Size := 0;
 
    CRLF : constant String := ASCII.CR & ASCII.LF;
 
@@ -270,40 +278,193 @@ procedure Radio_Rx is
       Height    => SH1107_Codec.Height,
       Set_Pixel => Set_Pixel);
 
+   --  App-local 3x5 digit font scaled x3 with Fill_Rect blocks. Glyph
+   --  rows are 3-bit masks for columns 0, 1, 2. Covers 0 .. 9, '.',
+   --  '%', and '-' for the delivery readout.
+   type Row_Mask is range 0 .. 7;
+   type Glyph is array (0 .. 4) of Row_Mask;
+
+   function Digit_Glyph (C : Character) return Glyph is
+   begin
+      case C is
+         when '0' => return [7, 5, 5, 5, 7];
+         when '1' => return [2, 6, 2, 2, 7];
+         when '2' => return [7, 1, 7, 4, 7];
+         when '3' => return [7, 1, 7, 1, 7];
+         when '4' => return [5, 5, 7, 1, 1];
+         when '5' => return [7, 4, 7, 1, 7];
+         when '6' => return [7, 4, 7, 5, 7];
+         when '7' => return [7, 1, 2, 2, 2];
+         when '8' => return [7, 5, 7, 5, 7];
+         when '9' => return [7, 5, 7, 1, 7];
+         when '.' => return [0, 0, 0, 0, 2];
+         when '%' => return [5, 1, 2, 4, 5];
+         when '-' => return [0, 0, 7, 0, 0];
+         when others => return [0, 0, 0, 0, 0];
+      end case;
+   end Digit_Glyph;
+
+   function Cell_On (Mask : Row_Mask; Col : Natural) return Boolean is
+   begin
+      case Col is
+         when 0 => return (Mask mod 2) = 1;
+         when 1 => return ((Mask / 2) mod 2) = 1;
+         when others => return ((Mask / 4) mod 2) = 1;
+      end case;
+   end Cell_On;
+
+   procedure Draw_Big_Glyph
+     (X : Integer;
+      Y : Integer;
+      G : Glyph)
+   is
+   begin
+      for Row in 0 .. 4 loop
+         for Col in 0 .. 2 loop
+            if Cell_On (G (Row), Col) then
+               Gfx.Fill_Rect
+                 (X + Col * 3, Y + Row * 3, 3, 3, True);
+            end if;
+         end loop;
+      end loop;
+   end Draw_Big_Glyph;
+
+   procedure Draw_Big_Text
+     (X : Integer;
+      Y : Integer;
+      T : String)
+   is
+   begin
+      for I in T'Range loop
+         Draw_Big_Glyph
+           (X + (I - T'First) * 10, Y, Digit_Glyph (T (I)));
+      end loop;
+   end Draw_Big_Text;
+
+   --  Integer per-myriad delivery percentage: rx / (rx + lost) * 10000.
+   --  Shows --.-% until 10 frames have been received.
+   function Delivery_Text return String is
+   begin
+      if Rx_Total < 10 then
+         return "--.-%";
+      else
+         declare
+            Total     : constant Accum := Rx_Total + Lost_Total;
+            Permyriad : Accum := 0;
+            Whole     : Accum;
+            Tenth     : Accum;
+         begin
+            if Total > 0 then
+               Permyriad := (Rx_Total * 10000) / Total;
+            end if;
+            Whole := Permyriad / 100;
+            Tenth := (Permyriad / 10) mod 10;
+            return Trim_LL (Whole) & "." & Trim_LL (Tenth) & "%";
+         end;
+      end if;
+   end Delivery_Text;
+
+   function Rssi_Text return String is
+      Avg : Accum := 0;
+   begin
+      if Rssi_Count = 0 then
+         return "RSSI --/--/--/--";
+      end if;
+      Avg := Rssi_Sum / Rssi_Count;
+      return "RSSI " & Trim_LL (Accum (Last_Rssi_dBm))
+        & "/" & Trim_LL (Rssi_Min)
+        & "/" & Trim_LL (Avg)
+        & "/" & Trim_LL (Rssi_Max);
+   end Rssi_Text;
+
+   --  32-column RSSI history strip in rows 51 .. 56. Each sample is a
+   --  3-pixel column at 4-pixel pitch. -100 .. -30 dBm is clipped to
+   --  1 .. 6 rows; the -127 sentinel draws no bar.
+   procedure Draw_Rssi_Graph is
+      Sample : Integer;
+      Level  : Integer;
+      H      : Natural;
+      Idx    : Natural;
+      X      : Integer;
+   begin
+      if History_Count = 0 then
+         return;
+      end if;
+      for K in 0 .. History_Count - 1 loop
+         Idx := (History_Index + History_Size - History_Count + K)
+           mod History_Size;
+         Sample := Rssi_History (Idx);
+         if Sample /= -127 then
+            if Sample < -100 then
+               Level := -100;
+            elsif Sample > -30 then
+               Level := -30;
+            else
+               Level := Sample;
+            end if;
+            H := 1 + ((Level + 100) * 5) / 70;
+            if H > 6 then
+               H := 6;
+            end if;
+            X := (History_Size - History_Count + K) * 4;
+            Gfx.Fill_Rect (X, 57 - H, 3, H, True);
+         end if;
+      end loop;
+   end Draw_Rssi_Graph;
+
    procedure Render_Receiver is
       St : SH1107_Driver.Write_Status := SH1107_Driver.Ok;
       Was_Flipped : constant Boolean :=
         SH1107_Driver.Flipped (Display);
+      Delivery : constant String := Delivery_Text;
       Status_Text : constant String :=
-        (if Radio_Ok then "OK" else "ERR");
+        (if not Radio_Ok then "ERR"
+         elsif Clock - Last_Fetch_Time > Milliseconds (3000) then "NO LINK"
+         else "OK");
+      Right_X : constant Integer := Delivery'Length * 10;
       Rx_Line : constant String :=
-        "RX:" & Trim_LL (Rx_Total) & " LOST:" & Trim_LL (Lost_Total);
+        "RX " & Trim_LL (Rx_Total);
+      Lost_Line : constant String :=
+        "LOST " & Trim_LL (Lost_Total);
       Seq_Line : constant String :=
-        "SEQ:" & Trim_LL (Accum (Last_Seq)) & " DUP:" & Trim_LL (Dup_Total);
-      Rssi_Line : constant String :=
-        "RSSI:" & Trim_LL (Accum (Last_Rssi_dBm)) & "dBm";
+        "SEQ " & Trim_LL (Accum (Last_Seq))
+        & " TX T+" & Trim_LL (Last_Tx_Uptime) & "s";
+      Count_Line : constant String :=
+        "DUP " & Trim_LL (Dup_Total)
+        & " NETDUP " & Trim_LL (Net_Dup_Total);
+      Rssi_Line : constant String := Rssi_Text;
    begin
       if Was_Flipped then
          SH1107_Driver.Set_Flip (Display, I2C_Bus, False, St);
       end if;
       Gfx.Clear (On => False);
 
-      Gfx.Draw_String (0, 0, "RX HUB 0x01", Invert => False);
+      --  Inverted header strip with title left and status tag right.
+      Gfx.Fill_Rect
+        (0, 0, SH1107_Codec.Width, 8, On => True);
+      Gfx.Draw_String (1, 0, "RX HUB 01", Invert => True);
       Gfx.Draw_String
         (SH1107_Codec.Width - 6 * Status_Text'Length, 0,
-         Status_Text, Invert => False);
+         Status_Text, Invert => True);
+
+      --  Big delivery percentage and the RX/LOST counters beside it.
+      Draw_Big_Text (0, 8, Delivery);
+      Gfx.Draw_String (Right_X, 8, Rx_Line, Invert => False);
+      Gfx.Draw_String (Right_X, 15, Lost_Line, Invert => False);
+
+      Gfx.Draw_String (0, 23, Seq_Line, Invert => False);
+      Gfx.Draw_String (0, 30, Count_Line, Invert => False);
 
       if Has_Message and then Last_Len > 0 then
-         Gfx.Draw_String (0, 12, Last_Message (1 .. Last_Len),
+         Gfx.Draw_String (0, 37, Last_Message (1 .. Last_Len),
                           Invert => False);
       else
-         Gfx.Draw_String (0, 12, Step_Text, Invert => False);
+         Gfx.Draw_String (0, 37, Step_Text, Invert => False);
       end if;
 
-      Gfx.Draw_String (0, 24, Rx_Line, Invert => False);
-      Gfx.Draw_String (0, 34, Seq_Line, Invert => False);
       Gfx.Draw_String (0, 44, Rssi_Line, Invert => False);
-      Gfx.Draw_String (0, 54, "A:RST B:FLIP C:BLK", Invert => False);
+      Draw_Rssi_Graph;
+      Gfx.Draw_String (0, 57, "A:RST B:FLIP C:BLK", Invert => False);
 
       if Was_Flipped then
          SH1107_Driver.Set_Flip (Display, I2C_Bus, True, St);
@@ -394,6 +555,7 @@ begin
    Next_Display := Clock + Milliseconds (250);
    Next_OLED_Retry := Clock + Milliseconds (500);
    Next_Radio_Retry := Clock + Seconds (1);
+   Next_Heartbeat := Clock + Seconds (1);
 
    loop
       USB_Stack.Poll;
@@ -420,7 +582,18 @@ begin
             exit when F_St = No_Data;
 
             Last_Rssi_dBm := Rssi;
+            Last_Fetch_Time := Clock;
             Rx_Total := Rx_Total + 1;
+
+            Rssi_History (History_Index) := Rssi;
+            if History_Count < History_Size then
+               History_Count := History_Count + 1;
+            end if;
+            if History_Index = History_Size - 1 then
+               History_Index := 0;
+            else
+               History_Index := History_Index + 1;
+            end if;
 
             Rssi_Sum := Rssi_Sum + Accum (Last_Rssi_dBm);
             if Rssi_Count = 0 then
@@ -551,6 +724,9 @@ begin
                Rssi_Sum := 0;
                Rssi_Count := 0;
                Last_Rssi_dBm := -127;
+               Rssi_History := [others => -127];
+               History_Index := 0;
+               History_Count := 0;
                Has_Message := False;
                Last_Len := 0;
                Last_Message := [others => ' '];
@@ -602,6 +778,13 @@ begin
          OLED_Ready := (OLED_St = SH1107_Driver.Ok
                         and then Flush_St = SH1107_Driver.Ok);
          Display_Dirty := False;
+      end if;
+
+      --  Once-a-second heartbeat refreshes the status tag for NO LINK
+      --  aging, and rendering stays capped at one refresh per 250 ms.
+      if Clock >= Next_Heartbeat then
+         Next_Heartbeat := Next_Heartbeat + Seconds (1);
+         Display_Dirty := True;
       end if;
 
       if Display_Dirty and then Clock >= Next_Display then
