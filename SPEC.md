@@ -1,6 +1,6 @@
 # Fountain Ada — System Specification
 
-Version 3.0 — 2026-12-25. Supersedes v2.0. This document matches the code
+Version 3.1 — 2026-12-25. Supersedes v3.0. This document matches the code
 and repositories as they exist today: the driver publication sprint is
 complete, the drivers live in standalone repositories, and the remaining
 index work is maintainer-paced. Sections marked PLANNED describe agreed
@@ -30,22 +30,64 @@ Design rules inherited from that experience:
 
 ## 2. Hardware platform
 
-- Controller: Adafruit Feather RP2040 with RFM69 (PID 5712).
-- Radio: RFM69HCW (SX1231H, 915 MHz default) on SPI1 — SCK = GPIO14,
-  MOSI = GPIO15, MISO = GPIO8, CS = GPIO16, RST = GPIO17, DIO0 = GPIO21.
-- Display: Adafruit 128x64 SH1107 OLED FeatherWing, I2C address 0x3C.
-  (The published driver crate is named `sh1107_driver`: the index name
-  `sh1107` already belongs to an unrelated 128x128 driver.)
-- Clock: Adafruit DS3231 RTC FeatherWing, I2C address 0x68.
-  OLED and RTC share I2C1 (GPIO2 = SDA, GPIO3 = SCL) behind the single
-  `rp2040_i2c1_bus` adapter object. Any concurrent access (RTOS tasks)
-  must be serialized with a mutex — the adapter object is the designated
-  future synchronization point; the mutex itself is not yet implemented.
+- Controller: Adafruit Feather RP2040 with RFM69 (PID 5712) — per-node
+  details, pin map and radio settings are in §2.1.
+- Display driver note: the published crate is named `sh1107_driver`
+  because the index name `sh1107` already belongs to an unrelated 128x128
+  driver.
+- Shared I2C1: OLED and RTC share I2C1 (GPIO2 = SDA, GPIO3 = SCL) behind
+  the single `rp2040_i2c1_bus` adapter object. Any concurrent access (RTOS
+  tasks) must be serialized with a mutex — the adapter object is the
+  designated future synchronization point; the mutex itself is not yet
+  implemented.
 - Onboard NeoPixel data is GPIO4 (the CS pin is GPIO16, not the pixel).
   Deferred to the proper production project; no firmware uses it yet.
-- Planned: anemometer on ADC (wind speed); Power Relay FeatherWing
-  switching a 120 VAC contactor for the pond sump pump, with RC snubber /
-  MOV across the contactor coil.
+
+### 2.1 Production 5-Node Star Topology (PLANNED, spring)
+
+All nodes run on Adafruit Feather RP2040 RFM69 (PID 5712, internal
+SPI1: SCK=GPIO14, MOSI=GPIO15, MISO=GPIO8, CS=GPIO16, RST=GPIO17,
+DIO0=GPIO21) linked at 0x10001000 via rp2040_app_boot.
+
+* Node 0x01 — Indoor Display & Command Hub (node_hub)
+  * Hardware: Feather RP2040 RFM69 + Adafruit 128x64 SH1107 OLED
+    FeatherWing (I2C1: GPIO2 SDA, GPIO3 SCL, addr 0x3C; Buttons A/B/C
+    on GPIO9/GPIO6/GPIO5).
+  * Optional Console: Digi XBee S1 (2.4 GHz, transparent UART mode)
+    on UART0 (GPIO0 TX -> XBee DIN, GPIO1 RX <- XBee DOUT, 3.3V/GND)
+    for untethered STAT/LOSS/RESYNC logging and bounded ASCII
+    commands (TIME SET, WIND THRESH, CMD_TEST_PUMP, STATUS) without
+    using the 3-button OLED menu.
+  * Runtime: Ravenscar/Jorvik SMP RTOS (embedded-rp2040) + hardware
+    watchdog.
+* Node 0x02 — Weather, Timekeeper & Pond Contactor (node_wind)
+  * Hardware: Feather RP2040 RFM69 + Anemometer (ADC0: GPIO26) +
+    DS3231 RTC FeatherWing (I2C1: GPIO2/GPIO3, addr 0x68) +
+    Non-latching Power Relay FeatherWing (GPIO10) driving a Zettler
+    XMC0-257-FBBC 25A/150A LRA 120 VAC definite-purpose contactor
+    (with RC snubber / MOV across contactor coil A1/A2) for the pond
+    sump pump.
+  * Runtime: Bare-metal superloop (light-cortex-m0p) + WFI +
+    hardware watchdog.
+* Node 0x03 — Fiberglass Fountain (node_fountain_cap)
+  * Hardware: Feather RP2040 RFM69 + External non-contact capacitive
+    water sensor (~3 s debounce) + Power Relay FeatherWing switching
+    a small 120 VAC aquarium fountain pump (with RC snubber / MOV).
+  * Runtime: Bare-metal superloop (light-cortex-m0p) + WFI + hardware
+    watchdog.
+* Node 0x04 — Stone Basin Fountain (node_fountain_opt)
+  * Hardware: Feather RP2040 RFM69 + Shaded/downward-mounted optical
+    prism IR liquid level sensor (~3 s debounce, avoids stone-wall
+    attenuation and galvanic scale) + Power Relay FeatherWing
+    switching an aquarium fountain pump (with RC snubber / MOV).
+  * Runtime: Bare-metal superloop (light-cortex-m0p) + WFI + hardware
+    watchdog.
+* Node 0x05 — Gate Exit Magnetic Probe Interlock (node_gate)
+  * Hardware: Feather RP2040 RFM69 + Adafruit Latching Relay
+    FeatherWing (COM + NO wired in series with EMX VMD202 magnetic
+    exit probe trigger wire) + optional gate controller sense input.
+  * Runtime: Bare-metal superloop (light-cortex-m0p) + WFI + hardware
+    watchdog.
 
 ## 3. Repository map
 
@@ -256,36 +298,79 @@ Wire format (carried in the radio payload):
 
 ## 7. Control logic — `fountain_core` (PLANNED, spring)
 
-- Wind hysteresis, two tiers: pump protection engages at 15 km/h
-  sustained, hard cutoff at 30 km/h; release thresholds below engagement
-  (exact values TBD from anemometer characterization).
+- Wind hysteresis, two tiers: superseded by §7.1 — fast-trip on the 30 s
+  rolling ADC peak with slow-recovery cooldown windows. §7.1 is the single
+  authority; no other hysteresis rule applies.
 - Timekeeping: permanent Alberta Time (UTC-6, no DST). On boot, check
   DS3231 OSF; if set, raise `RTC_Fault` and force `Daytime_OK := False`
   until time is set.
-- Latching relay: boot sequence forces the relay through a defined reset
-  pulse so the contactor state is known, never assumed.
-- Fail-safe policy (must be explicit and tested): relay node behavior on
-  master silence, on stale wind data, and on RTC fault — default is the
-  safe state (pump off) unless a documented reason dictates otherwise.
+- Relay states at boot: the gate latching relay (0x05) is pulse-reset to
+  physically Open before the superloop (§7.1), and the pond contactor
+  (0x02) is a non-latching NO pilot relay — state is known, never assumed.
+- Fail-safe policy (must be explicit and tested): the per-node contracts
+  are §7.1. Default is the safe state (pump off / gate probe disabled);
+  master silence maps to Hub poll age exceeding 3 minutes (§7.1).
 - The polled fountain cycle (single master polls each node; unanswered
   poll gets one immediate retry, then the node is marked missed for that
   cycle; command phase with validity windows; master-silence fail-safe)
   is built on `sx1231_net` at this layer — it is application logic, not
   part of the generic crate.
 
+### 7.1 Per-Node Autonomous Fail-Safes & SPARK Postconditions
+
+* Two-Tier Chinook Wind Hysteresis (Node 0x02, asymmetric fast-trip /
+  slow-recovery):
+  * Water Tier (Wind_Water_Safe): Trips False immediately on any gust
+    > 15 km/h (100 ms median-of-3 ADC sampling, 30 s rolling peak);
+    recovers True only after wind stays < 10 km/h continuously for
+    the cooldown window (3-5 min).
+  * Gate Tier (Wind_Gate_Safe): Trips False immediately on any gust
+    > 30 km/h (prevents roadside marker-post flex from
+    false-triggering the EMX exit probe); recovers True only after
+    wind stays < 20 km/h continuously for the cooldown window.
+* Pond Contactor (0x02): Non-latching pilot relay (NO); cuts
+  contactor immediately if not Daytime_OK, RTC_Fault (OSF = 1), not
+  Wind_Water_Safe, or Hub poll age exceeds 3 minutes.
+* Fountain Pumps (0x03, 0x04 — Compute_Pump_State):
+  * Water = Dry => Compute_Pump_State = Off (un-bypassable invariant,
+    including during bounded <= 5 s CMD_TEST_PUMP commissioning runs).
+  * (not Manual_Test_Active) and (not Is_Day or not Wind_Water_Safe
+    or Link = Stale) => Compute_Pump_State = Off.
+* Gate Exit Interlock (0x05 — Compute_Gate_Exit_State):
+  * Mandatory Boot Reset: On power-up before entering the superloop,
+    pulse RESET coil so COM/NO contacts start physically Open (exit
+    probe disabled).
+  * Compute_Gate_Exit_State = Enabled iff Wind_Gate_Safe and
+    (Link = Fresh) (independent of Is_Day so vehicles can exit at
+    night when wind <= 30 km/h).
+* Optional UART0 Command Port (0x01): Pure-SPARK bounded line buffer
+  (Max_Line_Len = 64, discards on overflow) fed by a non-blocking
+  Poll_Byte interface (SPARK_Mode Off RP2040 UART0 adapter;
+  stdin/script source in ui_sim).
+
 ## 8. Concurrency — production firmware (PLANNED, spring)
 
-Target: Ravenscar-profile Ada tasking, provable with SPARK.
+Per-node runtime split (§2.1): the hub node (0x01) runs a Ravenscar-profile
+Ada tasking firmware (Jorvik / embedded-rp2040 SMP RTOS), provable with
+SPARK; the other four nodes (0x02–0x05) are bare-metal superloop firmware
+(`light-cortex-m0p`) with WFI. Tasking detail below applies to the hub.
 
-- One protocol task owns the radio and the `sx1231_net` state machine.
+- One high-priority protocol task owns the radio and the `sx1231_net`
+  state machine.
 - Radio drain at priority above rendering; the SX1231 FIFO holds a
   single packet, so the radio must be serviced promptly regardless of
   display work.
-- OLED rendering in its own task, fed by a mailbox/queue; display lag
-  has no protocol consequence.
+- OLED rendering in its own lower-priority task, fed by a mailbox/queue;
+  display lag has no protocol consequence.
+- OLED & Optional XBee Console Task (Core 1 / Lower Priority):
+  Renders dirty SH1107 pages from a mailbox/queue, samples debounced
+  A/B/C buttons (GPIO9/6/5, swapping A <-> C when Flipped = True),
+  and drains UART0 (GPIO0/1, 32-byte hardware RX FIFO) into the
+  bounded fountain_core command parser. Display or UART lag has zero
+  impact on the high-priority sx1231_net protocol task.
 - I2C1 mutex serializing OLED (0x3C) and RTC (0x68) access inside the
   `rp2040_i2c1_bus` adapter object.
-- RP2040 hardware watchdog armed on the master.
+- RP2040 hardware watchdog armed on every node (§2.1).
 - Ambition: the full firmware, including tasking, in the zero-unproved
   column.
 
@@ -360,11 +445,13 @@ Done:
    (index merging itself is maintainer-paced — §3.3).
 6. Radio review fixes on hardware: TX FIFO clear, `Err_No_Packet`,
    session dedupe (tests 1–2 pass; test 3 deferred). DONE.
+7. SPEC v3.1 design: 5-node topology (§2.1) and per-node fail-safe
+   contracts (§7.1) documented; implementation spring. DONE.
 
 Next (spring thaw):
 
-7. `fountain_core`: wind hysteresis, RTC/daytime logic, relay
-   fail-safes, UI state machine; SPARK On.
+7. `fountain_core`: implement the §7.1 contracts (wind hysteresis,
+   RTC/daytime logic, pump/gate fail-safes, UI state machine); SPARK On.
 8. Production polled cycle on `sx1231_net` (master polls/clock/wind,
    command phase with validity windows).
 9. Production firmware: Ravenscar tasking, I2C1 mutex, watchdog,
@@ -374,6 +461,8 @@ Next (spring thaw):
     README stale-layout cleanup (§3.1), app manifest metadata
     (`maintainers-logins`, `website`), `radio_tx` unused-`use` warning,
     `sx1231_net` membership-test warnings.
+12. DEFERRED contingency (not a committed milestone): modem bandwidth
+    profiles — trigger and design sketch in §12.
 
 ## 12. Open questions / decisions
 
@@ -398,3 +487,22 @@ Next (spring thaw):
 - Recurring multi-second RF fades (if the soak shows a pattern):
   hunt for a neighbouring duty-cycled transmitter; one-off bursts are
   treated as RF weather and absorbed by the application cycle.
+- Modem bandwidth profiles — DEFERRED contingency (decided
+  2026-12-25): `sx1231` stays fixed ~50 kbit/s GFSK packet mode for now;
+  the overnight soak (223,615 delivered, 11 lost, 0 dup, avg RSSI
+  −52.4 dBm) leaves ~50 dB link margin, so profiles solve no current
+  problem. Interim knob: `Radio_Config.Power_dBm` up to 20 (+7 dB over
+  the current 13 dBm) — no code change. Trigger to implement: the
+  spring site survey at installed positions shows any link averaging
+  worse than about −85..−90 dBm or loss > 0.1% over a few thousand
+  frames. If triggered (design sketch, not scheduled): `Modem_Profile`
+  enum in `SX1231_Codec` with a proved settings table (`Standard_50k`
+  default bit-identical; `Medium_19k2`; `Long_9k6`; `Long_4k8` stair;
+  deviation ~ bitrate; RxBw/AfcBw stair 83.3/83.3, 41.7/83.3, 20.8/41.7,
+  20.8/41.7 kHz single-sided — 20.8 not 10.4 kHz at 4.8k for
+  crystal-offset margin at 915 MHz); TX timeout + poll cap derived from
+  the profile in `sx1231`; fix `sx1231_net` `Sent_At` to re-read
+  `Now_Ms` after `Send_Frame` returns; ack windows then 30/50/75/150 ms
+  supplied by the app from one profile constant; release
+  `sx1231`/`sx1231_net` as 0.2.0. Do NOT add this to driver READMEs
+  yet — SPEC only.
